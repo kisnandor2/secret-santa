@@ -117,21 +117,27 @@ browser build is committed under `public/vendor/`.
 
 ## 3. Configuration (`src/config.js`)
 
-| Env var | Default | Meaning |
-|---|---|---|
-| `PORT` | `3000` | HTTP listen port inside the container |
-| `SESSION_TTL_MIN` | `120` | Session lifetime from creation |
-| `MAX_SESSIONS` | `20` | Concurrent live sessions |
-| `MAX_PARTICIPANTS` | `50` | Per session, including a participating host |
-| `HEARTBEAT_MS` | `30000` | WS ping interval |
-| `AUTH_TIMEOUT_MS` | `5000` | Time allowed for the first `auth` message |
-| `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
-| `DB_PATH` | unset | SQLite file for session persistence. Unset disables persistence: sessions live in memory only, as before. |
+Configuration is read from `config/santa.json` at startup. The path can be
+overridden with the `CONFIG_FILE` environment variable. Docker publishing
+settings (`HOST_PORT`, `HOST_BIND`) remain in the environment.
 
-`loadConfig(env = process.env)` parses the values, checks they're positive
-integers, and returns `Object.freeze({...})`. An invalid value fails fast at
-startup with a clear message. Tests pass explicit overrides to `createApp()`
-and never touch `process.env`.
+| JSON key | Default | Meaning |
+|---|---|---|
+| `server.port` | `3000` | HTTP listen port inside the container |
+| `server.logLevel` | `info` | `debug` \| `info` \| `warn` \| `error` |
+| `limits.maxSessions` | `20` | Concurrent live sessions |
+| `limits.maxParticipants` | `50` | Per session, including a participating host |
+| `hosting.allowedIps` | `[]` | IP addresses that may create sessions, plus loopback (`127.0.0.1`, `::1`) |
+| `storage.dbPath` | `data/sessions.db` | SQLite file for session persistence |
+| `storage.bannerDir` | `null` | Folder with banner images (png/jpg/webp, at most 1 MB each) |
+
+Internal timings not in the config file: `HEARTBEAT_MS: 30000`, `AUTH_TIMEOUT_MS: 5000`.
+
+`loadConfig(env = process.env, readFile)` reads and validates the config file,
+returning `Object.freeze({...})` with flat keys (`PORT`, `LOG_LEVEL`,
+`MAX_SESSIONS`, `MAX_PARTICIPANTS`, `ALLOWED_HOST_IPS`, `DB_PATH`, `BANNER_DIR`).
+An invalid value fails fast at startup with a clear message. Tests pass explicit
+overrides to `createApp()` and never touch `process.env`.
 
 ---
 
@@ -143,16 +149,23 @@ export class AppError extends Error {
 }
 
 export const ERR = Object.freeze({
-  INVALID_INPUT:      { status: 400, message: 'Invalid input.' },
-  FORBIDDEN:          { status: 403, message: 'Only the host can do that.' },
-  NOT_FOUND:          { status: 404, message: 'Session not found. Check the code.' },
-  NAME_TAKEN:         { status: 409, message: 'That name is already taken in this session.' },
-  ALREADY_DRAWN:      { status: 409, message: 'The draw has already happened.' },
-  SESSION_FULL:       { status: 409, message: 'This session is full.' },
-  TOO_FEW:            { status: 409, message: 'At least 3 participants are needed to draw.' },
-  CANNOT_REMOVE_HOST: { status: 409, message: 'The host cannot be removed.' },
-  UNKNOWN_PARTICIPANT:{ status: 404, message: 'No such participant.' },
-  SESSION_LIMIT:      { status: 503, message: 'Too many active sessions. Try again later.' },
+  INVALID_INPUT:       { status: 400, message: 'Invalid input.' },
+  FORBIDDEN:           { status: 403, message: 'Only the host can do that.' },
+  HOST_NOT_ALLOWED:    { status: 403, message: 'Hosting is only available from approved addresses.' },
+  NOT_FOUND:           { status: 404, message: 'Session not found. Check the code.' },
+  NAME_TAKEN:          { status: 409, message: 'That name is already taken in this session.' },
+  ALREADY_DRAWN:       { status: 409, message: 'The draw has already happened.' },
+  SESSION_FULL:        { status: 409, message: 'This session is full.' },
+  TOO_FEW:             { status: 409, message: 'At least 3 participants are needed to draw.' },
+  CANNOT_REMOVE_HOST:  { status: 409, message: 'The host cannot be removed.' },
+  UNKNOWN_PARTICIPANT: { status: 404, message: 'No such participant.' },
+  UNKNOWN_BANNER:      { status: 400, message: 'That banner is not available.' },
+  WRONG_STAGE:         { status: 409, message: 'That is not possible at this stage of the session.' },
+  GIFTS_MISSING:       { status: 409, message: 'Every participant needs a gift before the presents can be opened.' },
+  NOT_ALL_OPENED:      { status: 409, message: 'Open every gift before delivering them.' },
+  UNKNOWN_GIFT:        { status: 404, message: 'No such gift.' },
+  NOT_DELIVERED:       { status: 409, message: 'Gifts have not been delivered yet.' },
+  SESSION_LIMIT:       { status: 503, message: 'Too many active sessions. Try again later.' },
 });
 
 export const fail = (key, message) => { throw new AppError(key, message ?? ERR[key].message, ERR[key].status); };
@@ -174,16 +187,29 @@ export const fail = (key, message) => { throw new AppError(key, message ?? ERR[k
 normalizeCode(raw)            // → "FROSTY-427"  | fail INVALID_INPUT
 parseName(raw)                // → { name, nameKey } | fail INVALID_INPUT
 parseFunFact(raw)             // → string (may be "") | fail INVALID_INPUT
-parseCreateBody(body)         // → { participate: true, name, nameKey, funFact } | { participate: false }
+parseEventName(raw)           // → string | null | fail INVALID_INPUT
+parseTheme(raw)               // → theme id | null | fail INVALID_INPUT
+parseBanner(raw)              // → banner name | null | fail UNKNOWN_BANNER
+parseGiftText(raw)            // → string | fail INVALID_INPUT; keeps line breaks (see below)
+parseCreateBody(body)         // → { participate: true|false, event, name?, nameKey?, funFact? }
 parseJoinBody(body)           // → { name, nameKey, funFact }
 ```
+
+Single-line fields (names, fun facts, event names) collapse all whitespace into
+single spaces. A gift is often a poem, so `parseGiftText` keeps its lines: it
+turns `\r\n` and `\r` into `\n` and tabs into two spaces, strips trailing
+whitespace on each line, allows at most one blank line in a row, trims the whole
+text, and rejects every other control or invisible character. 1–800 code points,
+a newline counting as one; 800 code points of 4-byte characters still fit the
+4 kB WebSocket frame limit.
 
 Rules:
 - `typeof raw === 'string'` is required. Anything else is `INVALID_INPUT`.
 - `clean(s) = s.normalize('NFC').replace(/\s+/g, ' ').trim()`.
-- Reject any C0/C1 control character remaining after `clean`: `/[\u0000-\u001F\u007F-\u009F]/`.
-- Length is counted in code points (`[...s].length`): name 1–40, funFact 0–200.
-- `nameKey = name.toLocaleLowerCase('und')`, used only for uniqueness checks.
+- Reject control characters and bidi overrides: `/[\u0000-\u001F\u007F-\u009F...]/`.
+- Length is counted in code points (`[...s].length`): name 1–40, funFact 0–200,
+  eventName 1–60, gift 1–800.
+- `nameKey = name.replace(/[‌‍]/g, '').toLocaleLowerCase('und')` for uniqueness checks.
 - Code: `raw.trim().toUpperCase()` must match `/^[A-Z]{3,10}-\d{3}$/`.
 - `participate` defaults to `true` when absent. An explicit `false` ignores
   `name` and `funFact` even if they're present.
@@ -229,6 +255,20 @@ export function assign(ids, randomInt) {
   }
   return new Map(a.map((id, k) => [id, a[(k + 1) % a.length]]));
 }
+
+/**
+ * Shuffles an array in place (Fisher–Yates).
+ * @param {any[]} a
+ * @param {(maxExclusive:number)=>number} randomInt
+ * @returns {any[]} the same array, shuffled
+ */
+export function shuffle(a, randomInt) {
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
 ```
 
 Properties guaranteed for n ≥ 3 (and tested):
@@ -237,6 +277,31 @@ Properties guaranteed for n ≥ 3 (and tested):
 - it's one n-cycle
 - it has no 2-cycles
 - every cycle is equally likely, each with probability 1/(n−1)!
+
+### 5.4 `src/themes.js` and `src/banners.js`
+
+```js
+// themes.js
+export const THEMES = Object.freeze([
+  Object.freeze({ id: 'classic', label: 'Classic Christmas' }),
+  Object.freeze({ id: 'frost', label: 'Winter frost' }),
+  Object.freeze({ id: 'cabin', label: 'Cosy cabin' }),
+  Object.freeze({ id: 'minimal', label: 'Minimal' }),
+]);
+export const themeById = (id) => THEMES.find((t) => t.id === id) ?? null;
+
+// banners.js
+export function createBannerCatalog({ dir, fs = nodeFs }) {
+  // Lists banner images in `dir`: png/jpg/webp, up to 1 MB, safe names only.
+  // A `null` dir means no banners. The folder is read on every call, so files
+  // an admin adds or removes show up without a restart.
+  return { list(), resolve(name) };
+}
+```
+
+The catalog throws if `dir` is not null and not a directory. The `list()`
+result is `[{ name, path, size }]` sorted by name. `resolve(name)` returns
+`{ name, path, size }` or `null`.
 
 ---
 
@@ -262,17 +327,22 @@ export function createStore({
 
 ```js
 /** @typedef {{ id, token, name, nameKey, funFact, isHost: boolean, assignedTo: string|null }} Participant */
+/** @typedef {{ id, text, opened: boolean }} Gift */
 /** @typedef {{
  *   code, hostToken, hostParticipantId: string|null, createdAt: number,
- *   state: 'waiting'|'drawn',
+ *   state: 'waiting'|'drawn'|'opened'|'delivered',
+ *   event: { name: string|null, theme: string|null, banner: string|null },
  *   participants: Map<string, Participant>,   // insertion order = join order
- *   timer
+ *   gifts: Map<giverId, Gift>,
+ *   boardOrder: string[],                     // shuffled gift giver ids, set at opening
+ *   claimed: Set<string>                      // participant ids who opened their own gift
  * }} Session */
 const sessions = new Map();   // code → Session
 ```
 
 A participating host's `Participant.token` **is** `hostToken`, so the host
-only ever uses one token.
+only ever uses one token. Sessions never expire; they are only deleted when
+the host closes them.
 
 ### 6.3 Public API
 
@@ -281,24 +351,32 @@ change is complete.
 
 | Method | Auth | Allowed in | Effect / return | Errors |
 |---|---|---|---|---|
-| `createSession(parsedCreate)` | – | – | Creates the session and adds the host as a participant if they participate. Arms the TTL timer. → `{ code, hostToken, participantId \| null }` | `SESSION_LIMIT` |
+| `createSession(parsedCreate)` | – | – | Creates the session and adds the host as a participant if they participate. → `{ code, hostToken, participantId \| null }` | `SESSION_LIMIT` |
 | `join(code, parsedJoin)` | – | `waiting` | Adds a participant → `{ participantId, token }`. Emits `participants_changed`. | `NOT_FOUND`, `ALREADY_DRAWN`, `NAME_TAKEN`, `SESSION_FULL` |
 | `authenticate(code, token)` | token | any | → `{ role: 'host'\|'participant', participantId \| null }` or `null` | `NOT_FOUND` |
 | `removeParticipant(code, token, id)` | host | `waiting` | Deletes the participant. Emits `removed`, then `participants_changed`. | `FORBIDDEN`, `ALREADY_DRAWN`, `UNKNOWN_PARTICIPANT`, `CANNOT_REMOVE_HOST` |
 | `draw(code, token)` | host | `waiting` | Sets `state = 'drawn'` **first**, then sets `assignedTo` on everyone. Emits `drawn`. | `FORBIDDEN`, `ALREADY_DRAWN`, `TOO_FEW` |
-| `close(code, token)` | host | any | Clears the timer and deletes the session. Emits `closed { reason: 'host' }`. | `FORBIDDEN`, `NOT_FOUND` |
-| `hostView(code)` | (caller) | any | → `{ state, participants: [{ id, name, funFact, isHost }] }` (no tokens, no assignments) | `NOT_FOUND` |
-| `resultFor(code, participantId)` | (caller) | `drawn` | → `{ assignedName, assignedFunFact }` or `null` | `NOT_FOUND` |
+| `writeGift(code, token, text)` | participant | `drawn` | Writes or rewrites the gift for the participant's match. Emits `gift_written`. | `FORBIDDEN`, `WRONG_STAGE` |
+| `openPresents(code, token)` | host | `drawn` | Sets `state = 'opened'`, shuffles `boardOrder`. Emits `opened`. | `FORBIDDEN`, `WRONG_STAGE`, `GIFTS_MISSING` |
+| `unwrapGift(code, token, giftId)` | host | `opened` | Marks one gift as opened. Emits `gift_unwrapped`. | `FORBIDDEN`, `WRONG_STAGE`, `UNKNOWN_GIFT` |
+| `deliver(code, token)` | host | `opened` | Sets `state = 'delivered'`. Emits `delivered`. | `FORBIDDEN`, `WRONG_STAGE`, `NOT_ALL_OPENED` |
+| `claimGift(code, token)` | participant | `delivered` | Marks the receiver as having claimed their gift. → `{ text }`. Emits `gift_claimed`. | `FORBIDDEN`, `NOT_DELIVERED` |
+| `close(code, token)` | host | any | Deletes the session. Emits `closed { reason: 'host' }`. | `FORBIDDEN`, `NOT_FOUND` |
+| `eventOf(code)` | (caller) | any | → `{ name, theme, banner }` | `NOT_FOUND` |
+| `hostView(code)` | (caller) | any | → `{ state, expected, participants: [{ id, name, funFact, isHost, claimed }] }` (no tokens, no assignments) | `NOT_FOUND` |
+| `matchFor(code, participantId)` | (caller) | drawn+ | → `{ assignedName, assignedFunFact }` or `null` | `NOT_FOUND` |
+| `ownGift(code, participantId)` | (caller) | delivered | → `{ claimed, text }` or `null` | `NOT_FOUND` |
+| `board(code)` | (caller) | drawn/opened | → `[{ id, opened, text }]` or `[]` | `NOT_FOUND` |
 | `participantName(code, participantId)` | (caller) | any | → string or `null` | |
 | `on(listener)` | – | – | Subscribes. → `unsubscribe()` | |
 | `size()` | – | – | Number of live sessions (for tests and `/healthz`) | |
-| `dispose()` | – | – | Clears all timers and sessions (for tests and shutdown) | |
-| `exportSession(code)` | – | any | → full session snapshot (tokens, `assignedTo` included) for `persist.js`, or `null` | |
-| `restoreSessions(list)` | – | – | Rehydrates sessions from snapshots at startup, arming a timer for the *remaining* TTL. → `{ restored: string[], expired: string[] }`; a session whose TTL elapsed while the process was down is skipped, not extended | |
+| `dispose()` | – | – | Clears all sessions (for tests and shutdown) | |
+| `exportSession(code)` | – | any | → full session snapshot (tokens, `assignedTo`, gifts) for `persist.js`, or `null` | |
+| `restoreSessions(list)` | – | – | Rehydrates sessions from snapshots at startup. → `[code]` | |
 
-`hostView`, `resultFor` and `participantName` don't check authorization
-themselves. Only `hub` calls them, and only for a socket that has already
-authenticated with the right role (§7.3).
+`hostView`, `matchFor`, `ownGift`, `board`, `eventOf` and `participantName` don't
+check authorization themselves. Only `hub` calls them, and only for a socket that
+has already authenticated with the right role (§7.3).
 
 Check order inside `join` matters, so that errors are deterministic:
 `NOT_FOUND → ALREADY_DRAWN → SESSION_FULL → NAME_TAKEN`.
@@ -323,11 +401,21 @@ must say so.
           └─────┬──────┘───────────────┘
                 │ draw (host, n ≥ 3)
                 ▼
-          ┌────────────┐  authenticate / resultFor only
+          ┌────────────┐  writeGift (givers)
           │   drawn    │
           └─────┬──────┘
+                │ openPresents (host, all gifts in)
+                ▼
+          ┌────────────┐  unwrapGift (host)
+          │   opened   │
+          └─────┬──────┘
+                │ deliver (host, all opened)
+                ▼
+          ┌────────────┐  claimGift (receivers)
+          │ delivered  │
+          └─────┬──────┘
                 │
- close(host) or TTL from either state
+           close (host) from any state
                 ▼
            (deleted — emits closed)
 ```
@@ -339,45 +427,51 @@ must say so.
 { type: 'participants_changed', code }
 { type: 'removed',  code, participantId }
 { type: 'drawn',    code }
-{ type: 'closed',   code, reason: 'host' | 'ttl' }
+{ type: 'gift_written', code }
+{ type: 'opened',   code }
+{ type: 'gift_unwrapped', code }
+{ type: 'delivered', code }
+{ type: 'gift_claimed', code, participantId }
+{ type: 'closed',   code, reason: 'host' }
 ```
 
 Events carry only identifiers. The hub pulls whatever view it needs. A
 listener that throws is caught and logged, so it can't break the store.
 
-### 6.6 TTL
+### 6.6 Persistence
 
-`createSession` arms `timers.setTimeout(() => expire(code), ttlMs)` and calls
-`.unref?.()` on the handle so the timer never keeps the process alive. `expire`
-deletes the session and emits `closed { reason: 'ttl' }`. `close` and
-`dispose` call `clearTimeout`.
+Sessions never expire; they are only deleted when the host closes them.
+Persistence is handled by `src/persist.js` (§6.7).
 
-### 6.7 `src/persist.js` — surviving a restart (optional)
+### 6.7 `src/persist.js` — surviving a restart
 
 ```js
-export function createPersistence({ dbPath, store, log }) → {
-  loadAll(),            // → snapshot[] for store.restoreSessions()
-  removeSession(code),  // used by app.js to drop a session that expired while down
-  close(),              // unsubscribes from store and closes the DB handle
+export function createPersistence({ dbPath, store, log, now }) → {
+  loadAll(),                  // → snapshot[] for store.restoreSessions()
+  getArchivedResult(code, token), // → { text } | null for a closed session
+  close(),                    // unsubscribes from store and closes the DB handle
 }
 ```
 
-Only created when `config.DB_PATH` is set (§3); otherwise sessions are
-memory-only, exactly as before this feature existed. It's a plain listener on
-`store.on(...)`, so `store` itself stays synchronous and I/O-free (D5, D10):
+It's a plain listener on `store.on(...)`, so `store` itself stays synchronous
+and I/O-free (D5, D10):
 
 | Store event | Action |
 |---|---|
-| `created`, `participants_changed`, `removed`, `drawn` | `store.exportSession(code)`, then upsert that session's row and fully replace its participant rows, inside one transaction |
-| `closed` | Delete the session's row and participant rows |
+| `created`, `participants_changed`, `removed`, `drawn`, `gift_written`, `opened`, `gift_unwrapped`, `delivered`, `gift_claimed` | `store.exportSession(code)`, then upsert the session's row and fully replace its participant and gift rows, inside one transaction |
+| `closed` | Archive the session, then delete its live rows |
 
 Uses `node:sqlite` (`DatabaseSync`, built into Node 24, no new dependency),
-with two tables, `sessions` and `participants` (one row per participant, with
-a `seq` column to preserve join order). Writes are synchronous and
-transactional (`BEGIN`/`COMMIT`/`ROLLBACK`), so a session's row is never left
-half-written. A write that fails *after* startup is logged (`persist_failed`)
-and the in-memory store is unaffected — persistence is a mirror, never a
-dependency of correctness while the process is up.
+with schema version 2 (`PRAGMA user_version`): `sessions`, `participants`,
+`gifts` (live), plus `sessions_archive`, `participants_archive`, `gifts_archive`
+(closed sessions, kept forever). Participant rows have a `seq` column to
+preserve join order; the board order is stored as JSON on the session row.
+Version 0 (the open-join build) and 1 (the invite-only build) have different
+layouts: a database with app tables and any other version is refused at
+startup, never migrated. The database folder is created if it is missing. Writes are synchronous and transactional (`BEGIN`/`COMMIT`/`ROLLBACK`),
+so a session's row is never left half-written. A write that fails *after*
+startup is logged (`persist_failed`) and the in-memory store is unaffected —
+persistence is a mirror, never a dependency of correctness while the process is up.
 
 **Fail fast at startup:** opening the DB and running `CREATE TABLE IF NOT
 EXISTS` (a real write) happens inside `createPersistence`'s constructor, not
@@ -388,40 +482,37 @@ error. `createApp` calls it before building the HTTP server, so the process
 never starts listening — no half-up app silently running without
 persistence.
 
-**Startup (`app.js`):** if `config.DB_PATH` is set, `createPersistence(...)`
-is constructed right after `store`, then `store.restoreSessions(persistence.loadAll())`
-runs before `listen()`. Sessions reported as `expired` (TTL elapsed while the
-process was down) are removed from the DB via `persistence.removeSession`.
-`app.close()` calls `persistence.close()`.
+**Startup (`app.js`):** `createPersistence(...)` is constructed right after
+`store`, then `store.restoreSessions(persistence.loadAll())` runs before
+`listen()`. `app.close()` calls `persistence.close()`.
 
 Since the DB holds tokens in plaintext, `DB_PATH` must point at a volume no
 one else can read; see §12.
 
-### 6.8 Archive: looking up a result after the session is gone (D11)
+### 6.8 Archive: looking up a gift after the session is gone (D11)
 
-When `removeSession(code)` runs — on `closed` (host close or TTL), *and* on
-app.js's startup cleanup of a session that expired while the process was
-down — it first copies whatever is currently on disk for that session into
-`sessions_archive`/`participants_archive`, then deletes the live rows. This
-is the only place that writes the archive; the live `sessions`/`participants`
-tables and `store.restoreSessions()` never see it.
+When `closed` runs (host close only, since sessions never expire), it first
+copies whatever is currently on disk for that session into
+`sessions_archive`/`participants_archive`/`gifts_archive`, then deletes the
+live rows. This is the only place that writes the archive; the live tables and
+`store.restoreSessions()` never see it.
 
 `code` is **not** the archive's key: the 28,800-code space (§5.2) gets reused
 over an event's lifetime, so the same code can belong to many archived
 sessions over time. `sessions_archive` has its own surrogate
-`archive_id INTEGER PRIMARY KEY AUTOINCREMENT`; `participants_archive` rows
-reference it, not `code`.
+`archive_id INTEGER PRIMARY KEY AUTOINCREMENT`; `participants_archive` and
+`gifts_archive` reference it, not `code`.
 
 ```js
-persistence.getArchivedResult(code, token)  // → { assignedName, assignedFunFact } | null
+persistence.getArchivedResult(code, token)  // → { text } | null
 ```
 
 Looks up every archived session under `code` (most recent first), and within
 each one, every participant, comparing `token` with `tokenEquals` (the same
 constant-time comparison `store.authenticate` uses). Returns the first match
-whose `assignedTo` resolves to a name — i.e. **one token → one result**,
-never a participant list, and never anyone else's match. A wrong token, an
-unknown code, or a session that closed before the draw all return `null`;
+whose giver's gift resolves to a text — i.e. **one token → one gift**,
+never a participant list, and never anyone else's gift. A wrong token, an
+unknown code, or a session that closed before delivery all return `null`;
 the HTTP layer turns that into a uniform 404, same as an unknown code
 elsewhere, so there's nothing to distinguish by probing it.
 
@@ -429,15 +520,14 @@ HTTP:
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `GET` | `/api/sessions/:code/result?token=...` | – | `200 { assignedName, assignedFunFact }`, or `404 NOT_FOUND` if there's nothing for that `(code, token)` pair, or if `DB_PATH` isn't set |
+| `GET` | `/api/sessions/:code/result?token=...` | – | `200 { text }`, or `404 NOT_FOUND` if there's nothing for that `(code, token)` pair |
 
-Client (`identity.js`/`main.js`): a session that closes with a drawn result
+Client (`identity.js`/`main.js`): a session that closes with a delivered result
 no longer wipes the stored identity immediately. `main.js` calls
 `GET .../result` with the token it already has; if a result comes back, it's
-shown (reusing the gift-box reveal UI) and the identity is *kept*, so the
-"Continue as X?" banner on a later visit can show the same result again. If
-nothing comes back (never drawn, wrong token, or persistence disabled), the
-identity is cleared exactly as before this feature existed.
+shown and the identity is *kept*, so the "Continue as X?" banner on a later
+visit can show the same result again. If nothing comes back (never delivered,
+wrong token), the identity is cleared.
 
 ---
 
@@ -495,18 +585,17 @@ the host's own card and lets the same fan-out code deliver the host's result.
 |---|---|
 | `participants_changed` | `participants_update` to every socket in `hosts` |
 | `removed { participantId }` | That participant's sockets: send `removed`, then close `4011`. Drop them from the registry. |
-| `drawn` | Every socket in `members[pid]`: `draw_result` (`resultFor(pid)`). Every host socket: `draw_complete`, then `participants_update` (state = drawn). A host socket gets its `draw_result` through the `members` fan-out, never through a host-only path. |
+| `drawn` | Every socket in `members[pid]`: `match` (`matchFor(pid)`). Broadcast `board` and `participants_update` to everyone. |
+| `gift_written`, `opened`, `gift_unwrapped` | Broadcast `board` and `participants_update` to everyone. |
+| `delivered` | Broadcast `board` and `participants_update` to everyone. Every socket in `members[pid]`: `own_gift` (`ownGift(pid)`). |
+| `gift_claimed { participantId }` | That participant's sockets: `own_gift` (`ownGift(pid)`). Broadcast `participants_update` to hosts. |
 | `closed { reason }` | Every socket in the room: `session_closed { reason }`, then close `4010`. Delete the room. |
-
-Send order on `drawn` for a participating host's socket: `draw_result`, then
-`draw_complete`, then `participants_update`. The client must handle any order
-(§8.4).
 
 ### 7.5 Welcome sequence (on successful auth)
 
-- **Host:** `welcome`, then `participants_update`. If the state is `drawn`:
-  `draw_complete`, plus `draw_result` if `participantId` isn't null.
-- **Participant:** `welcome`. If the state is `drawn`: `draw_result`.
+- **Host:** `welcome`, then `participants_update`, then `board`.
+- **Participant:** `welcome`, then `board`. If the state is `drawn`/`opened`:
+  `match`. If the state is `delivered`: `own_gift`.
 
 This one sequence handles first connect, refresh, reconnect, and being
 offline at draw time.
@@ -518,8 +607,8 @@ offline at draw time.
 | `1000/1001/1006…` | normal / network / server restart | Reconnect with backoff |
 | `1008` | Auth timed out (e.g. phone suspended mid-connect) | Reconnect with backoff, keep identity |
 | `4001` | Auth failed | Forget identity, go to landing ("Your session link is invalid") |
-| `4004` | Session not found | Forget identity, go to landing ("Session ended or not found") |
-| `4010` | Session closed (by host or TTL) | Forget identity, show "Session ended" |
+| `4004` | Session not found | Check archive; if no gift found, forget identity and go to landing ("Session ended or not found") |
+| `4010` | Session closed (by host) | Check archive; if gift found, show it; otherwise forget identity and show "Session ended" |
 | `4011` | Removed by host | Forget identity, show "The host removed you from this session" |
 
 The client treats any close code from 4000 to 4999 as **terminal** and does
@@ -535,9 +624,12 @@ All frames are UTF-8 JSON objects with a string `type` field.
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `POST` | `/api/sessions` | `{ participate?: boolean = true, name?: string, funFact?: string }` | `201 { code, hostToken, participantId: string \| null }` |
+| `POST` | `/api/sessions` | `{ participate?: boolean, name?, funFact?, eventName?, theme?, banner? }` | `201 { code, hostToken, participantId: string \| null }` |
 | `POST` | `/api/sessions/:code/join` | `{ name: string, funFact?: string }` | `201 { code, participantId, token }` (`code` comes back normalized) |
-| `GET`  | `/api/sessions/:code/result?token=...` | – | `200 { assignedName, assignedFunFact }` or `404 NOT_FOUND` — see §6.8 |
+| `GET`  | `/api/sessions/:code/result?token=...` | – | `200 { text }` or `404 NOT_FOUND` — see §6.8 |
+| `GET`  | `/api/capabilities` | – | `200 { canHost: boolean }` |
+| `GET`  | `/api/decorations` | – | `200 { themes, banners }` |
+| `GET`  | `/api/banners/:name` | – | `200` (image) or `404` |
 | `GET`  | `/healthz` | – | `200 { ok: true, sessions: n }` |
 | `GET`  | `/*` | – | Static files from `public/`. Unknown non-API paths serve `index.html`. |
 
@@ -551,6 +643,11 @@ Client → server:
 ```ts
 { type: 'auth', code: string, token: string }          // must be first
 { type: 'start_draw' }                                  // host
+{ type: 'write_gift', text: string }                    // participant
+{ type: 'open_presents' }                               // host
+{ type: 'unwrap_gift', id: string }                     // host
+{ type: 'deliver' }                                     // host
+{ type: 'claim_gift' }                                  // participant
 { type: 'remove_participant', id: string }              // host
 { type: 'close_session' }                               // host
 ```
@@ -559,23 +656,27 @@ Server → client:
 
 ```ts
 { type: 'welcome', role: 'host'|'participant', code: string,
-  state: 'waiting'|'drawn', participantId: string|null, name: string|null }
+  state: 'waiting'|'drawn'|'opened'|'delivered', participantId: string|null, name: string|null,
+  event: { name: string|null, theme: string|null, banner: string|null } }
 
-{ type: 'participants_update', state: 'waiting'|'drawn',
+{ type: 'participants_update', state: string, expected: number,
   participants: { id: string, name: string, funFact: string,
-                  isHost: boolean, connected: boolean }[] }           // hosts only
+                  isHost: boolean, connected: boolean, claimed: boolean }[] }  // hosts only
 
-{ type: 'draw_complete' }                                             // hosts only
-{ type: 'draw_result', assignedName: string, assignedFunFact: string } // own result only
+{ type: 'board', state: string, expected: number,
+  boxes: { id: string, opened: boolean, text: string|null }[] }
+
+{ type: 'match', assignedName: string, assignedFunFact: string }  // own match only
+{ type: 'own_gift', claimed: boolean, text: string|null }         // own gift after delivery
 { type: 'removed' }
-{ type: 'session_closed', reason: 'host'|'ttl' }
+{ type: 'session_closed', reason: 'host' }
 { type: 'error', re: string|null, error: string, message: string }
 ```
 
 **Invariant (asserted in tests):** no server frame ever contains a `token`
 other than in the HTTP response to its owner. No frame ever contains an
-`assignedTo` field. A socket only ever receives the `draw_result` for its own
-`participantId`.
+`assignedTo` field. A socket only ever receives the `match` for its own
+`participantId`, and only its own `own_gift`.
 
 ### 8.3 Client identity storage (`public/js/identity.js`)
 
@@ -610,20 +711,24 @@ app still works, just without resuming.
 
 ### 8.4 Client view state machine (`public/js/main.js`)
 
+The browser client is not yet updated for the gift stages. This section
+describes the intended behavior once updated.
+
 ```
-landing ──Host──► hostCreate ──POST ok──► hostRoom(waiting) ──draw_complete──► hostRoom(drawn)
-   │                                                                     └─ "Reveal my match" ─► revealed (local only)
-   └─Participant─► join ──POST ok──► waiting ──draw_result──► reveal(box closed) ──tap──► reveal(opened)
-any ──terminal close (drawn, result found in archive)──► ended(message + result)
+landing ──Host──► hostCreate ──POST ok──► hostRoom(waiting) ──drawn──► hostRoom(drawn) ──opened──► hostRoom(opened) ──delivered──► hostRoom(delivered)
+   │
+   └─Participant─► join ──POST ok──► waiting ──match──► writing ──opened──► watching ──own_gift──► delivered(box closed) ──tap──► delivered(opened)
+any ──terminal close (delivered, result found in archive)──► ended(message + gift)
 any ──terminal close (otherwise)──► ended(message)
 ```
 
-- The view is derived from `(role, server state, local flags)`. Apart from
-  `revealedByHost` and `boxOpened`, the client never assumes state the server
-  hasn't confirmed.
-- On the host, `draw_result` is stored in memory and **never** displayed until
-  the user clicks "Reveal my match". After a refresh it's hidden again.
-- On a participant, `draw_result` switches to the closed gift box. A tap opens it.
+- The view is derived from `(role, server state, local flags)`. The client
+  never assumes state the server hasn't confirmed.
+- On the host, the board shows wrapped boxes (drawn), unwrapping boxes
+  (opened), and a list of receivers (delivered).
+- On a participant, `match` shows who to write for. The board shows the gift
+  count. Once opened, the participant watches boxes unwrap. Once delivered,
+  the participant sees one wrapped gift of their own and taps to open it.
 - The Draw button is enabled when `participants.length >= 3 && state === 'waiting'`.
   It opens a native `<dialog>` that asks "Draw for N people? No one else can
   join after this." On confirm it sends `start_draw` and disables the button
@@ -663,7 +768,7 @@ it finds one (§11.4).
 ## 9. `src/http.js` — Express app
 
 ```js
-export function createHttpApp({ store, publicDir, log }) → express.Application
+export function createHttpApp({ store, publicDir, log, banners, persistence, canHostFrom }) → express.Application
 ```
 
 Middleware order:
@@ -688,18 +793,46 @@ Middleware order:
 The route handlers are thin:
 
 ```js
+api.get('/capabilities', (req, res) => res.json({ canHost: canHostFrom(req.socket.remoteAddress) }));
+
+api.get('/decorations', (req, res) => res.json({
+  themes: THEMES,
+  banners: banners.list().map(b => b.name),
+}));
+
+api.get('/banners/:name', (req, res) => {
+  const banner = banners.resolve(req.params.name);
+  if (!banner) fail('NOT_FOUND', 'No such banner.');
+  res.sendFile(path.resolve(banner.path), { headers: { 'Cache-Control': 'public, max-age=3600' } });
+});
+
 api.post('/sessions', (req, res) => {
-  const out = store.createSession(parseCreateBody(req.body));
+  if (!canHostFrom(req.socket.remoteAddress)) fail('HOST_NOT_ALLOWED');
+  const parsed = parseCreateBody(req.body);
+  if (parsed.event.banner !== null && !banners.resolve(parsed.event.banner)) fail('UNKNOWN_BANNER');
+  const out = store.createSession(parsed);
   log.info('session_created', { code: out.code, hostParticipates: out.participantId !== null });
   res.status(201).json(out);
 });
+
 api.post('/sessions/:code/join', (req, res) => {
   const code = normalizeCode(req.params.code);
   const out = store.join(code, parseJoinBody(req.body));
   log.info('participant_joined', { code });
   res.status(201).json({ code, ...out });
 });
+
+api.get('/sessions/:code/result', (req, res) => {
+  const code = normalizeCode(req.params.code);
+  const result = persistence?.getArchivedResult(code, req.query.token) ?? null;
+  if (!result) fail('NOT_FOUND', 'No gift found for that session and token.');
+  res.json(result);
+});
 ```
+
+**Hosting restrictions:** `POST /api/sessions` is only allowed from loopback
+(`127.0.0.1`, `::1`) and the addresses in `hosting.allowedIps`. The check uses
+the socket address (`req.socket.remoteAddress`); there is no proxy header trust.
 
 ---
 
@@ -790,27 +923,54 @@ restarting the server.
 
 ### 11.2 Unit test matrix
 
+**`config.test.js`**
+- Validates the config file schema: unknown keys, wrong types, missing required
+  sections are rejected.
+- IP list validation: valid IPs are accepted, invalid IPs are rejected.
+- File not found and invalid JSON both throw clear errors.
+
 **`validate.test.js`**
 - Names: trim and collapse whitespace, the 1/40 length boundaries (40 accepted,
   41 rejected), and length counted in code points (emoji count as 1).
   Control characters and non-strings are rejected.
 - Codes: `frosty-427` → `FROSTY-427`. `FROSTY427`, `F-1` and `""` are rejected.
+- Event names, themes, banners: validation and blank handling.
+- Gift text: 1-800 characters.
 - Create body: `{}` means participate with a missing name, so it's rejected.
   `{ participate: false }` is OK. `{ participate: 'no' }` is rejected.
+
+**`codes.test.js`**
+- Codes match the expected format.
+- Tokens are base64url strings.
+- `tokenEquals` is constant-time and handles non-strings.
 
 **`draw.test.js`**
 - For n = 2..30, with 200 seeds each: bijective, no fixed points, a single
   n-cycle, and (for n ≥ 3) no 2-cycles.
 - The same seed gives the same output.
 - Uniformity for n = 4 with `seededRandomInt(42)`, 6000 runs: each of the 6
-  possible cycles appears 1000 ± 200 times. That's about 7 standard
-  deviations, so it doesn't flake, yet it catches biased shuffles. An earlier
-  version of this spec ran Sattolo's algorithm and then linked neighbours. That
-  version never produced one of the 6 cycles and produced another twice as
-  often, and this test caught it.
+  possible cycles appears 1000 ± 200 times.
 - n < 2 throws `RangeError`.
 
-**`store.test.js`** (`fakeTimers` + `seededRandomInt`)
+**`log.test.js`**
+- JSON output format.
+- Level filtering works.
+- Never logs tokens, names, or assignments.
+
+**`banners.test.js`**
+- Lists banners from a directory.
+- Rejects files over 1 MB.
+- Resolves banner names to paths.
+
+**`themes.test.js`**
+- Theme list is frozen.
+- `themeById` works.
+
+**`errors.test.js`**
+- Error codes map to status codes.
+- `fail` throws AppError with the right fields.
+
+**`store.test.js`** (`seededRandomInt`)
 - Create, with the host participating: one participant, `isHost: true`, whose
   token equals `hostToken`.
 - Create with the host opting out: 0 participants and `hostParticipantId === null`.
@@ -827,54 +987,52 @@ restarting the server.
   draw gives `ALREADY_DRAWN`.
 - `draw` thresholds: host participating + 2 joiners → OK. Host opted out + 2
   joiners → `TOO_FEW`. Host opted out + 3 joiners → OK.
-- `draw` twice → `ALREADY_DRAWN`, with the assignments unchanged (compared
-  as a deep snapshot).
+- `draw` twice → `ALREADY_DRAWN`, with the assignments unchanged.
 - `draw` with an opted-out host: the host never appears as a giver or a receiver.
-- `resultFor` returns the right name and fun fact for every participant.
+- Gift stages: `writeGift` works in drawn, rejected in other stages. `openPresents`
+  rejected if gifts missing. `unwrapGift` works in opened. `deliver` rejected if
+  not all opened. `claimGift` works in delivered.
+- `matchFor`, `ownGift`, `board` return the right data for each stage.
 - `hostView` never contains `token`, `nameKey`, or `assignedTo`.
-- TTL: `advance(ttl - 1)` → the session still exists. `advance(1)` → it's
-  gone, and `closed { reason: 'ttl' }` was emitted. This works in both states.
-- `close` clears the timer: `pending()` is 0 afterwards.
-- `dispose` leaves `size()` at 0 and `pending()` at 0.
+- Sessions never expire; only the host closes them.
+- `dispose` leaves `size()` at 0.
 - A listener that throws doesn't stop other listeners from running.
 
-### 11.2.1 `persist.test.js`
+**`persist.test.js`**
 
 Uses a real SQLite file in a temp directory (`fs.mkdtempSync`), never
 `:memory:`, since the point is surviving a process restart.
 
-- `created`/`participants_changed`/`removed`/`drawn` each mirror the full
-  session (including tokens and `assignedTo`) into SQLite; `closed` deletes it.
-- TTL expiry (via `fakeTimers`) also deletes the session from SQLite.
+- All state-changing events mirror the full session (including tokens,
+  `assignedTo`, and gifts) into SQLite; `closed` archives then deletes it.
 - A second `createStore` + `createPersistence` pointed at the same file
   restores a session via `restoreSessions(persistence.loadAll())`, with
-  `authenticate`, `resultFor`, and `hostView` all matching the pre-restart
-  store.
-- Full app-level restart: `startTestServer({ DB_PATH })`, create/join/draw
+  `authenticate`, `matchFor`, `ownGift`, and `hostView` all matching the
+  pre-restart store.
+- Full app-level restart: `startTestServer({ DB_PATH })`, create/join/draw/write/open/deliver
   over real HTTP/WS, `app.close()` (simulating a crash — no `closed` event),
   then a second `startTestServer({ DB_PATH })` against the same file. A
-  participant's and the host's `draw_result` after reconnecting match what
-  they got before the restart.
+  participant's gift after reconnecting matches what they had before the restart.
 - Two sessions in the same DB file persist, close, and restore independently
   (closing one doesn't touch the other's rows).
-- `app.js` removes a session from the DB, not just from memory, when its TTL
-  elapsed while the process was down.
 - `createPersistence` (and `createApp`, transitively) throws immediately,
   naming `DB_PATH`, if the DB file can't be opened and written to (e.g. a
   missing directory) — and never reaches `listen()`.
-- Archive (§6.8): a closed, drawn session's result is retrievable per
+- Archive (§6.8): a closed, delivered session's gift is retrievable per
   participant by their own token, never anyone else's, and never a list. A
-  session closed before the draw has no archived result. A session that
-  expired while the process was down is archived too, not just dropped. A
-  session code reused for an unrelated later session doesn't leak the old
-  archive into a lookup against the new one (`archive_id`, not `code`, scopes
-  each archived session — see §6.8). `GET /api/sessions/:code/result` is a
-  uniform 404 for a wrong token, a missing token, and persistence disabled.
+  session closed before delivery has no archived result. A session code reused
+  for an unrelated later session doesn't leak the old archive into a lookup
+  against the new one (`archive_id`, not `code`, scopes each archived session).
+  `GET /api/sessions/:code/result` is a uniform 404 for a wrong token, a
+  missing token.
 
 ### 11.3 Integration tests
 
 **`http.test.js`**
 - `/healthz` returns 200. `/` returns HTML with a `Content-Security-Policy` header.
+- `/api/capabilities` returns `{ canHost }` based on the socket address.
+- `/api/decorations` returns themes and banner names.
+- `/api/banners/:name` serves a banner image or 404.
 - A create/join round-trip returns the documented status codes and bodies.
 - Every error code reachable over HTTP returns `{ error, message }` with the
   right status.
@@ -882,6 +1040,17 @@ Uses a real SQLite file in a temp directory (`fs.mkdtempSync`), never
 - `/api/*` responses carry `Cache-Control: no-store`. Unknown `/api/x`
   returns 404 JSON.
 - An XSS-shaped name round-trips unchanged as JSON data.
+- Hosting restrictions: POST /api/sessions from a non-loopback address not in
+  allowedIps gets 403 HOST_NOT_ALLOWED.
+
+**`app.test.js`**
+- Wires store, http, hub onto one server.
+- Persistence is created when DB_PATH is set.
+- Sessions are restored on startup.
+
+**`static.test.js`**
+- Static files are served from public/.
+- SPA fallback works for unknown paths.
 
 **`ws.test.js`**
 - **Auth:**
@@ -894,38 +1063,39 @@ Uses a real SQLite file in a temp directory (`fs.mkdtempSync`), never
   connects (`connected: true`) and after they close (`connected: false`).
 - **Authz:** `start_draw`, `remove_participant`, and `close_session` sent
   from a participant socket each get `error FORBIDDEN`.
-- **Happy path, host participating:** host + 4 joiners connected, `start_draw`.
-  - Each joiner receives exactly one `draw_result`.
-  - The host receives exactly one `draw_result` plus `draw_complete`.
-  - Collecting the 5 results as (own name → assignedName) gives a single
+- **Happy path, host participating:** host + 4 joiners connected, `start_draw`,
+  each writes a gift, host opens presents, unwraps each, delivers.
+  - Each participant receives `match`, `board` updates, `own_gift`.
+  - The host receives `board` and `participants_update` throughout.
+  - Collecting the 5 matches as (own name → assignedName) gives a single
     5-cycle with no one assigned to themselves.
 - **Happy path, host opted out:** host + 5 joiners.
-  - The host receives `draw_complete` and `none('draw_result')`.
-  - No result names the host.
+  - The host receives `board` and `participants_update`, never `match`.
+  - No match names the host.
 - **Privacy sweep** after both happy paths, over every frame seen by every
   socket:
   - no `token` field
   - no `assignedTo` field
-  - each socket sees at most one distinct `draw_result`, matching
-    `store.resultFor(itsPid)`
+  - each socket sees at most one distinct `match`, matching
+    `store.matchFor(itsPid)`
+  - each socket sees at most one `own_gift`, matching `store.ownGift(itsPid)`
 - **Race:**
   - Two host sockets each send `start_draw` in the same tick, and one socket
     sends it twice back-to-back.
   - The draw happens exactly once: every member gets exactly one
-    `draw_result`, and the losing requests get `error ALREADY_DRAWN`.
+    `match`, and the losing requests get `error ALREADY_DRAWN`.
 - **Reconnect after draw:** close a participant's socket, open a new one with
-  the same token, and get `welcome { state: 'drawn' }` with a `draw_result`
+  the same token, and get `welcome { state: 'drawn' }` with a `match`
   identical to the first.
 - **Offline at draw time:** a participant who joined over HTTP but had no
-  open socket gets their result on their first connect after the draw.
+  open socket gets their match on their first connect after the draw.
 - **Host reconnect:**
   - Before the draw, a new host socket gets `participants_update` and can draw.
-  - After the draw, a participating host gets `draw_complete` and the same
-    `draw_result`.
+  - After the draw, a participating host gets the same `match`.
 - **Two tabs:**
   - The same token on 2 sockets shows as one participant entry.
   - Closing one socket leaves `connected: true`. Closing both gives `false`.
-  - Both sockets receive the result.
+  - Both sockets receive the match and gift.
 - **Remove:**
   - The removed person's sockets get `removed` and then close with 4011.
   - The host list shrinks.
@@ -933,12 +1103,8 @@ Uses a real SQLite file in a temp directory (`fs.mkdtempSync`), never
 - **Close:**
   - Every socket gets `session_closed { reason: 'host' }` and closes with 4010.
   - A later HTTP join returns 404.
-- **TTL over the wire:** start the server with an injected `fakeTimers`
-  store, then `advance(ttl)`. Every socket gets
-  `session_closed { reason: 'ttl' }` and closes with 4010.
 - **Heartbeat:** with `HEARTBEAT_MS = 200`, a socket that has automatic pong
-  disabled (the `ws` client lets you override the `pong` behavior) is
-  terminated within 2 intervals, and the host sees `connected: false`.
+  disabled is terminated within 2 intervals, and the host sees `connected: false`.
 - **Bad frames:** invalid JSON and unknown `type` each give
   `error INVALID_INPUT`, and the socket stays open.
 
@@ -948,9 +1114,12 @@ Uses a real SQLite file in a temp directory (`fs.mkdtempSync`), never
 - Assert that `public/index.html` contains no inline `<script>` without `src`
   and no `style=` attribute, since the CSP would block them anyway.
 
-### 11.5 E2E (`test/e2e/flow.test.js`, Playwright, optional)
+### 11.5 E2E (`test/e2e/flow.test.js`, Playwright)
 
 Run with `npx playwright install chromium` once, then `npm run test:e2e`.
+Currently out of date until the client is updated for the gift stages.
+
+When updated:
 - Start the server on port 0 and launch Chromium headless.
 - Use 4 **separate browser contexts**, so each has its own storage: the host
   (participating) and three participants, one of them named
@@ -959,19 +1128,17 @@ Run with `npx playwright install chromium` once, then `npm run test:e2e`.
   `/?s=<CODE>`. The host's list shows 4 cards, and the XSS name appears as
   literal text in the DOM (`textContent` matches, and there's no `img`
   element in the list).
-- The host clicks Draw and confirms.
-  - Each participant page shows the closed box. After a tap, it shows a name
-    that isn't the participant's own.
-  - On the host page, the match isn't visible until "Reveal my match" is
-    clicked, then it is.
-- Reload one participant page. The same name is shown, with no new draw.
+- The host clicks Draw and confirms. Each participant writes a gift. The host
+  opens presents, unwraps each, then delivers. Each participant opens their
+  own gift.
+- Reload one participant page. The same gift is shown, with no new draw.
 - In every context, `window.__xss` is undefined.
 - The shared test server runs with `DB_PATH` set (a temp sqlite file), so the
   archive path (§6.8) is actually exercised, not silently disabled.
-- **Closed-session archive, three distinct ways back to the same result:**
-  - A participant still on the reveal view when the host ends the session
-    sees `session_closed` directly: the message changes, the gift she
-    already tapped open stays open, same name.
+- **Closed-session archive, three distinct ways back to the same gift:**
+  - A participant still on the delivered view when the host ends the session
+    sees `session_closed` directly: the message changes, the gift stays open,
+    same text.
   - Reloading that same tab afterward goes through auto-resume
     (`sessionStorage` survives a reload) and gets a WS `4004` against the
     now-gone live session; `onTerminal`'s 4004 branch falls back to the
@@ -1021,17 +1188,18 @@ services:
   santa:
     build: .
     image: secret-santa:local
-    ports: ["81:3000"]
+    ports: ["${HOST_BIND:-0.0.0.0}:${HOST_PORT:-81}:3000"]
     restart: unless-stopped
     init: true                  # proper PID 1 signal forwarding / zombie reaping
     read_only: true             # app only writes to the /data volume below
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      SESSION_TTL_MIN: "120"
-      DB_PATH: "/data/sessions.db"
+      CONFIG_FILE: "/config/santa.json"
     volumes:
       - santa-data:/data
+      - ./config/santa.json:/config/santa.json:ro
+      - ./banners:/banners:ro
 
 volumes:
   santa-data:
@@ -1045,7 +1213,8 @@ this is a single-purpose, short-lived app taken down after the event, but
 that's a real tradeoff, not a non-issue, if this code is ever reused for
 something with a real threat model. Don't back up or publish the volume.
 
-**`.dockerignore`**: `node_modules`, `.git`, `test/e2e`, `*.md`, `.env*`.
+**`.dockerignore`**: `node_modules`, `.git`, `test/`, `*.md`, `.env*`,
+`data/`, `banners/`, `.claude/`, `collab/`.
 
 If the app sits behind a reverse proxy, the proxy must forward
 `Upgrade`/`Connection` headers on `/ws` and allow idle connections for more
@@ -1057,17 +1226,18 @@ than 60 s (heartbeats every 30 s keep them alive).
 
 | Step | Deliverable | Done when |
 |---|---|---|
-| 1 | `package.json`, `errors.js`, `validate.js` + tests | `npm test` is green |
+| 1 | `package.json`, `config.js`, `errors.js`, `validate.js` + tests | `npm test` is green |
 | 2 | `draw.js` + tests | All properties pass, including the uniformity check |
-| 3 | `codes.js`, `store.js` + tests | The §11.2 store matrix is green |
-| 4 | `http.js`, `app.js`, `server.js` + `http.test.js` | `curl` create/join works locally |
-| 5 | `hub.js` + `ws.test.js` | The §11.3 WS matrix is green, including privacy and race |
-| 6 | Frontend: `dom`, `identity`, `api`, `socket`, `views`, `main` | Manual flow works in 4 browser profiles, and the static guard test is green |
-| 7 | `reveal.js`, CSS, animations, `prefers-reduced-motion` | Works on a phone-sized viewport |
-| 8 | Playwright E2E | `npm run test:all` is green |
-| 9 | Dockerfile + compose | `docker build --target test .` passes, and `/healthz` is OK through port 81 |
-| 10 | `persist.js` + `DB_PATH` wiring + `persist.test.js` | §11.2.1 is green, and a session survives `docker compose restart` with the `/data` volume mounted |
-| 11 | Pre-event checklist (`plan.md`) on the real server | Dry run done from a second machine and a phone |
+| 3 | `codes.js`, `log.js`, `themes.js`, `banners.js` + tests | Unit tests green |
+| 4 | `store.js` + tests | The §11.2 store matrix is green, including all gift stages |
+| 5 | `persist.js` + tests | §11.2 persist matrix is green, including archive |
+| 6 | `http.js`, `app.js`, `server.js` + `http.test.js`, `app.test.js` | `curl` create/join works locally, hosting restrictions work |
+| 7 | `hub.js` + `ws.test.js` | The §11.3 WS matrix is green, including privacy and race |
+| 8 | Frontend: `dom`, `identity`, `api`, `socket`, `views`, `main` | Manual flow works in 4 browser profiles, and the static guard test is green |
+| 9 | `reveal.js`, CSS, animations, `prefers-reduced-motion` | Works on a phone-sized viewport |
+| 10 | Playwright E2E | `npm run test:all` is green (currently out of date) |
+| 11 | Dockerfile + compose | `docker build --target test .` passes, and `/healthz` is OK through port 81 |
+| 12 | Pre-event checklist (`plan.md`) on the real server | Dry run done from a second machine and a phone |
 
-**Definition of done for v1:** steps 1–9 are green, and no log line contains a
-name, token, or assignment (spot-check `docker logs` after the dry run).
+**Definition of done:** steps 1–11 are green, and no log line contains a
+name, token, assignment, or gift text (spot-check `docker logs` after the dry run).

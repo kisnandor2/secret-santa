@@ -6,13 +6,13 @@ import { createLogger } from './log.js';
 import { createStore } from './store.js';
 import { createPersistence } from './persist.js';
 import { createBannerCatalog } from './banners.js';
-import { createHttpApp } from './http.js';
+import { createHostGate, createHttpApp } from './http.js';
 import { createHub } from './hub.js';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 
-// overrides: any config key (PORT, MAX_EVENT_DAYS, DB_PATH, ...) on top of
-// defaultConfig(), plus optional `log`, `store` and `persistence` instances
+// overrides: any config key (PORT, DB_PATH, BANNER_DIR, ...) on top of defaultConfig(),
+// plus optional `log`, `store` and `persistence` instances
 export function createApp(overrides = {}) {
   const { log: logOverride, store: storeOverride, persistence: persistenceOverride, ...configOverrides } = overrides;
   const config = { ...defaultConfig(), ...configOverrides };
@@ -25,17 +25,15 @@ export function createApp(overrides = {}) {
   const banners = createBannerCatalog({ dir: config.BANNER_DIR });
 
   const persistence = persistenceOverride !== undefined ? persistenceOverride
-    : config.DB_PATH ? createPersistence({ dbPath: config.DB_PATH, store, log })
-    : null;
+    : createPersistence({ dbPath: config.DB_PATH, store, log });
 
   if (persistence) {
-    const { restored, expired } = store.restoreSessions(persistence.loadAll());
-    for (const code of expired) persistence.removeSession(code);
-    log.info('sessions_restored', { restored: restored.length, expired: expired.length });
+    const restored = store.restoreSessions(persistence.loadAll());
+    log.info('sessions_restored', { restored: restored.length });
   }
 
   const server = http.createServer(createHttpApp({
-    store, publicDir, log, persistence, banners, maxEventDays: config.MAX_EVENT_DAYS,
+    store, publicDir, log, banners, persistence, canHostFrom: createHostGate(config.ALLOWED_HOST_IPS),
   }));
   const hub = createHub({ store, heartbeatMs: config.HEARTBEAT_MS, authTimeoutMs: config.AUTH_TIMEOUT_MS, log });
 

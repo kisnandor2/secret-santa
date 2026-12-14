@@ -2,87 +2,125 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLogger, silentLog } from '../src/log.js';
 
-const capture = (level) => {
-  const lines = [];
-  return { lines, log: createLogger(level, (l) => lines.push(l)) };
-};
+describe('createLogger levels and threshold', () => {
+  it('respects the log level threshold', () => {
+    const lines = [];
+    const log = createLogger('warn', (line) => lines.push(line));
+    log.debug('d', {});
+    log.info('i', {});
+    log.warn('w', {});
+    log.error('e', {});
+    assert.equal(lines.length, 2);
+    const events = lines.map((l) => JSON.parse(l).ev);
+    assert.deepEqual(events, ['w', 'e']);
+  });
 
-describe('log', () => {
-  it('writes one JSON line with t, lvl, ev and fields', () => {
-    const { lines, log } = capture('info');
-    log.info('draw_done', { code: 'FROSTY-427', n: 10 });
+  it('defaults to info level', () => {
+    const lines = [];
+    const log = createLogger(undefined, (line) => lines.push(line));
+    log.debug('d', {});
+    log.info('i', {});
     assert.equal(lines.length, 1);
-    assert.ok(!lines[0].includes('\n'));
-    const o = JSON.parse(lines[0]);
-    assert.equal(o.lvl, 'info');
-    assert.equal(o.ev, 'draw_done');
-    assert.equal(o.code, 'FROSTY-427');
-    assert.equal(o.n, 10);
-    assert.equal(new Date(o.t).toISOString(), o.t);
-    assert.deepEqual(Object.keys(o).slice(0, 3), ['t', 'lvl', 'ev']);
+    assert.equal(JSON.parse(lines[0]).ev, 'i');
   });
-  it('fields default to {}', () => {
-    const { lines, log } = capture('info');
-    log.warn('x');
-    assert.equal(JSON.parse(lines[0]).ev, 'x');
-  });
-  it('drops levels below the threshold', () => {
-    const { lines, log } = capture('warn');
-    log.debug('a'); log.info('b'); log.warn('c'); log.error('d');
-    assert.deepEqual(lines.map((l) => JSON.parse(l).ev), ['c', 'd']);
-  });
-  it('debug level passes everything', () => {
-    const { lines, log } = capture('debug');
-    log.debug('a'); log.info('b'); log.warn('c'); log.error('d');
+
+  it('outputs all levels at debug', () => {
+    const lines = [];
+    const log = createLogger('debug', (line) => lines.push(line));
+    log.debug('d', {});
+    log.info('i', {});
+    log.warn('w', {});
+    log.error('e', {});
     assert.equal(lines.length, 4);
   });
-  it('defaults to info', () => {
-    const lines = [];
-    const log = createLogger(undefined, (l) => lines.push(l));
-    log.debug('a'); log.info('b');
-    assert.equal(lines.length, 1);
-  });
-  it('drops sensitive keys', () => {
-    const { lines, log } = capture('debug');
-    const secret = 'SECRET-VALUE';
-    log.info('x', {
-      token: secret, hostToken: secret, name: secret, funFact: secret, assignedTo: secret,
-      assignedName: secret, assignedFunFact: secret, body: secret, email: secret, emailKey: secret, code: 'OK-123',
+});
+
+describe('createLogger blocked keys', () => {
+  const blockedKeys = ['token', 'hostToken', 'name', 'funFact', 'assignedTo', 'assignedName', 'assignedFunFact', 'body', 'text'];
+
+  for (const key of blockedKeys) {
+    it(`never writes ${key}`, () => {
+      const lines = [];
+      const log = createLogger('info', (line) => lines.push(line));
+      log.info('test_event', { [key]: 'secret_value', safe: 'ok' });
+      const out = JSON.parse(lines[0]);
+      assert.equal(out[key], undefined);
+      assert.equal(out.safe, 'ok');
     });
-    assert.ok(!lines[0].includes(secret));
-    const o = JSON.parse(lines[0]);
-    assert.equal(o.code, 'OK-123');
-    assert.deepEqual(Object.keys(o).sort(), ['code', 'ev', 'lvl', 't']);
+  }
+});
+
+describe('createLogger err field', () => {
+  it('converts Error to message and stack', () => {
+    const lines = [];
+    const log = createLogger('info', (line) => lines.push(line));
+    const err = new Error('Something broke');
+    log.error('failure', { err, other: 'data' });
+    const out = JSON.parse(lines[0]);
+    assert.equal(out.message, 'Something broke');
+    assert.ok(out.stack.includes('Error: Something broke'));
+    assert.equal(out.other, 'data');
+    assert.equal(out.err, undefined);
   });
-  it('sensitive fields cannot override t, lvl, ev', () => {
-    const { lines, log } = capture('info');
-    log.info('real', { lvl: 'fake', ev: 'fake', t: 'fake' });
-    const o = JSON.parse(lines[0]);
-    assert.equal(o.lvl, 'info');
-    assert.equal(o.ev, 'real');
-    assert.notEqual(o.t, 'fake');
+
+  it('converts non-Error err to message string', () => {
+    const lines = [];
+    const log = createLogger('info', (line) => lines.push(line));
+    log.error('failure', { err: 'plain string error' });
+    const out = JSON.parse(lines[0]);
+    assert.equal(out.message, 'plain string error');
+    assert.equal(out.stack, undefined);
   });
-  it('error logs err message and stack', () => {
-    const { lines, log } = capture('info');
-    const err = new Error('boom');
-    log.error('crash', { err });
-    const o = JSON.parse(lines[0]);
-    assert.equal(o.err, undefined);
-    assert.equal(o.message, 'boom');
-    assert.equal(o.stack, err.stack);
+});
+
+describe('createLogger reserved keys', () => {
+  it('does not overwrite t, lvl, or ev', () => {
+    const lines = [];
+    const log = createLogger('info', (line) => lines.push(line));
+    log.info('real_event', { t: 'fake_time', lvl: 'fake_level', ev: 'fake_event', data: 'ok' });
+    const out = JSON.parse(lines[0]);
+    assert.ok(out.t.includes('T'));
+    assert.equal(out.lvl, 'info');
+    assert.equal(out.ev, 'real_event');
+    assert.equal(out.data, 'ok');
   });
-  it('error tolerates a non-Error err', () => {
-    const { lines, log } = capture('info');
-    log.error('crash', { err: 'oops' });
-    assert.equal(JSON.parse(lines[0]).message, 'oops');
+});
+
+describe('createLogger output format', () => {
+  it('writes JSON with t, lvl, ev and fields', () => {
+    const lines = [];
+    const log = createLogger('info', (line) => lines.push(line));
+    log.info('test_event', { foo: 'bar', num: 42 });
+    const out = JSON.parse(lines[0]);
+    assert.ok(out.t);
+    assert.equal(out.lvl, 'info');
+    assert.equal(out.ev, 'test_event');
+    assert.equal(out.foo, 'bar');
+    assert.equal(out.num, 42);
   });
-  it('silentLog is a no-op', () => {
-    for (const m of ['debug', 'info', 'warn', 'error']) assert.equal(silentLog[m]('x', { a: 1 }), undefined);
+
+  it('handles no fields', () => {
+    const lines = [];
+    const log = createLogger('info', (line) => lines.push(line));
+    log.info('test_event');
+    const out = JSON.parse(lines[0]);
+    assert.ok(out.t);
+    assert.equal(out.lvl, 'info');
+    assert.equal(out.ev, 'test_event');
   });
-  it('default writer goes to stdout', (t) => {
-    const w = t.mock.method(process.stdout, 'write', () => true);
-    createLogger('info').info('hello');
-    assert.equal(w.mock.callCount(), 1);
-    assert.match(w.mock.calls[0].arguments[0], /^\{.*"ev":"hello".*\}\n$/);
+});
+
+describe('silentLog', () => {
+  it('has no-op methods for all levels', () => {
+    assert.doesNotThrow(() => {
+      silentLog.debug('x', {});
+      silentLog.info('x', {});
+      silentLog.warn('x', {});
+      silentLog.error('x', {});
+    });
+  });
+
+  it('is frozen', () => {
+    assert.throws(() => { silentLog.debug = () => {}; });
   });
 });

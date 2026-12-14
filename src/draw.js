@@ -1,7 +1,6 @@
-// Uniform single-cycle assignment (pure) — see plan-impl.md §5.3
-
+// Uniform single-cycle assignment and shuffling (pure) — see plan-impl.md §5.3
 /**
- * Uniformly random permutation (Fisher–Yates) of a copy of `items`.
+ * Fisher–Yates shuffle, returning a new array.
  * @template T
  * @param {readonly T[]} items
  * @param {(maxExclusive:number)=>number} randomInt
@@ -17,9 +16,8 @@ export function shuffle(items, randomInt) {
 }
 
 /**
- * Seat everyone in a uniformly random circle, then each person gives to the
- * next one. Every n-cycle comes from exactly n rotations of the seating, so
- * all (n-1)! cycles are equally likely.
+ * Seat everyone in a uniformly random circle, then each person gives to the next one.
+ * Every n-cycle comes from exactly n rotations of the seating, so all (n-1)! cycles are equally likely.
  * @param {readonly string[]} ids  length >= 2
  * @param {(maxExclusive:number)=>number} randomInt
  * @returns {Map<string,string>} giver id -> receiver id

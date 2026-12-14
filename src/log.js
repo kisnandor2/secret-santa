@@ -3,8 +3,7 @@ const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 
 // Defense in depth: these keys are never written, even if a caller passes them.
 const BLOCKED = new Set([
-  'token', 'hostToken', 'name', 'funFact', 'assignedTo', 'assignedName', 'assignedFunFact', 'body',
-  'email', 'emailKey',
+  'token', 'hostToken', 'name', 'funFact', 'assignedTo', 'assignedName', 'assignedFunFact', 'body', 'text',
 ]);
 
 export function createLogger(level = 'info', write = (line) => process.stdout.write(line + '\n')) {

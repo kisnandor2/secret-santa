@@ -1,24 +1,17 @@
 {
   "server": {
     "port": 3000,
-    "publicUrl": "https://santa.example.com",
     "logLevel": "info"
   },
   "limits": {
     "maxSessions": 20,
-    "maxParticipants": 50,
-    "maxEventDays": 60
+    "maxParticipants": 50
+  },
+  "hosting": {
+    "allowedIps": ["203.0.113.7"]
   },
   "storage": {
     "dbPath": "/data/sessions.db",
     "bannerDir": "/banners"
-  },
-  "smtp": {
-    "host": "smtp.example.com",
-    "port": 587,
-    "secure": false,
-    "user": "santa@example.com",
-    "pass": "change-me",
-    "from": "Secret Santa <santa@example.com>"
   }
 }

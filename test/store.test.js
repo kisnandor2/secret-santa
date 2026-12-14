@@ -1,16 +1,12 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createStore, MAX_TIMER_MS, STAGES, DELIVERY_KINDS, DELIVERY_STATUSES } from '../src/store.js';
-import { fakeTimers } from './helpers/fakeTimers.js';
+import { createStore } from '../src/store.js';
 import { seededRandomInt } from './helpers/rng.js';
-import { DAY_MS, eventSettings, person, hostInput } from './helpers/fixtures.js';
-
-const LIFETIME = 7 * DAY_MS; // eventSettings() ends 7 days after fake-timer time 0
+import { person, hostInput } from './helpers/fixtures.js';
 
 const counter = (prefix) => { let n = 0; return () => `${prefix}${++n}`; };
 const codeSeq = () => { let n = 0; return () => `W${n++}-${100 + n}`; };
 
-let timers;
 let events;
 let listenerErrors;
 
@@ -22,8 +18,7 @@ const make = (opts = {}) => {
     genCode: codeSeq(),
     genToken: counter('tok'),
     genId: counter('id'),
-    timers,
-    now: timers.now,
+    now: () => 1000,
     onListenerError: (e) => listenerErrors.push(e),
     ...opts,
   });
@@ -36,37 +31,42 @@ const throwsCode = (fn, errCode) => assert.throws(fn, (e) => e.code === errCode,
 const tokenOf = (store, code, participantId) =>
   store.exportSession(code).participants.find((p) => p.id === participantId).token;
 
-// host (participating unless told otherwise) + invited guests named by list
-const room = (store, { participate = true, names = [], event } = {}) => {
-  const created = store.createSession(hostInput({ participate, event }));
+// host (participating unless told otherwise) + guests who join
+const room = (store, { participate = true, names = [] } = {}) => {
+  const created = store.createSession(hostInput({ participate }));
   const guests = names.map((name) => {
-    const { participantId } = store.invite(created.code, created.hostToken, person(name, `fact ${name}`));
-    return { name, participantId, token: tokenOf(store, created.code, participantId) };
+    const joined = store.join(created.code, person(name, `fact ${name}`));
+    return { name, participantId: joined.participantId, token: joined.token };
   });
   return { c: created.code, hostToken: created.hostToken, hostPid: created.participantId, guests };
 };
 
+const STAGES = ['waiting', 'drawn', 'opened', 'delivered'];
+
+// advances from the session's current stage, so a test can walk the stages one step at a time
 const toStage = (store, r, stage) => {
-  if (STAGES.indexOf(stage) >= 1) store.draw(r.c, r.hostToken);
-  if (STAGES.indexOf(stage) >= 2) store.closeSubmissions(r.c, r.hostToken);
-  if (STAGES.indexOf(stage) >= 3) store.closePresentation(r.c, r.hostToken);
+  const steps = {
+    drawn: () => store.draw(r.c, r.hostToken),
+    opened: () => {
+      for (const g of r.guests) store.writeGift(r.c, g.token, `gift from ${g.name}`);
+      if (r.hostPid) store.writeGift(r.c, r.hostToken, 'gift from host');
+      store.openPresents(r.c, r.hostToken);
+    },
+    delivered: () => {
+      for (const gift of store.exportSession(r.c).gifts) store.unwrapGift(r.c, r.hostToken, gift.id);
+      store.deliver(r.c, r.hostToken);
+    },
+  };
+  const from = STAGES.indexOf(store.exportSession(r.c).state);
+  for (const next of STAGES.slice(from + 1, STAGES.indexOf(stage) + 1)) steps[next]();
 };
 
-const snapshot = (store, c) => store.hostView(c).participants.map((p) => [p.id, store.resultFor(c, p.id)]);
 const types = () => events.map((e) => e.type);
 
 describe('store', () => {
   beforeEach(() => {
-    timers = fakeTimers();
     events = [];
     listenerErrors = [];
-  });
-
-  it('exports its stages and delivery vocabularies, frozen', () => {
-    assert.deepEqual(STAGES, ['waiting', 'submitting', 'presenting', 'concluded']);
-    assert.deepEqual(DELIVERY_KINDS, ['organiser', 'invite', 'draw', 'gift']);
-    assert.deepEqual(DELIVERY_STATUSES, ['pending', 'sent', 'failed']);
-    for (const list of [STAGES, DELIVERY_KINDS, DELIVERY_STATUSES]) assert.ok(Object.isFrozen(list));
   });
 
   describe('createSession', () => {
@@ -76,16 +76,13 @@ describe('store', () => {
       assert.ok(out.participantId);
       assert.deepEqual(store.hostView(out.code), {
         state: 'waiting',
-        event: eventSettings(),
-        organiser: { name: 'Host', email: 'host@example.com', delivery: 'pending' },
+        expected: 1,
         participants: [{
-          id: out.participantId, name: 'Host', email: 'host@example.com', funFact: 'likes tea', isHost: true,
-          opened: false, delivery: { invite: null, draw: null, gift: null },
+          id: out.participantId, name: 'Host', funFact: 'likes tea', isHost: true, claimed: false,
         }],
       });
       assert.deepEqual(store.authenticate(out.code, out.hostToken), { role: 'host', participantId: out.participantId });
       assert.equal(store.size(), 1);
-      assert.equal(timers.pending(), 1);
       assert.deepEqual(events, [{ type: 'created', code: out.code }]);
     });
 
@@ -95,22 +92,21 @@ describe('store', () => {
       assert.equal(tokenOf(store, out.code, out.participantId), out.hostToken);
     });
 
-    it('with an opted-out host: no participant, organiser still known', () => {
+    it('with an opted-out host: no participant', () => {
       const store = make();
       const out = store.createSession(hostInput({ participate: false }));
       assert.equal(out.participantId, null);
       const view = store.hostView(out.code);
       assert.deepEqual(view.participants, []);
-      assert.deepEqual(view.organiser, { name: 'Host', email: 'host@example.com', delivery: 'pending' });
       assert.deepEqual(store.authenticate(out.code, out.hostToken), { role: 'host', participantId: null });
     });
 
     it('copies the event settings', () => {
       const store = make();
-      const event = eventSettings({ emoji: '🎄' });
+      const event = { name: 'Office party', theme: 'celebration', banner: 'party' };
       const out = store.createSession(hostInput({ event }));
       event.name = 'changed';
-      assert.equal(store.hostView(out.code).event.name, 'Office party');
+      assert.equal(store.eventOf(out.code).name, 'Office party');
     });
 
     it('code collision retries', () => {
@@ -144,97 +140,58 @@ describe('store', () => {
     });
   });
 
-  describe('invite', () => {
-    it('adds a guest with a pending invite and emits invited then participants_changed', () => {
+  describe('join', () => {
+    it('adds a guest and emits participants_changed', () => {
       const store = make();
       const r = room(store);
       events.length = 0;
-      const out = store.invite(r.c, r.hostToken, person('Bob', 'pre-filled'));
-      assert.deepEqual(Object.keys(out), ['participantId']);
-      assert.deepEqual(events, [
-        { type: 'invited', code: r.c, participantId: out.participantId },
-        { type: 'participants_changed', code: r.c },
-      ]);
+      const out = store.join(r.c, person('Bob', 'likes tea'));
+      assert.deepEqual(Object.keys(out), ['participantId', 'token']);
+      assert.deepEqual(events, [{ type: 'participants_changed', code: r.c }]);
       const bob = store.hostView(r.c).participants.find((p) => p.id === out.participantId);
       assert.deepEqual(bob, {
-        id: out.participantId, name: 'Bob', email: 'bob@example.com', funFact: 'pre-filled', isHost: false,
-        opened: false, delivery: { invite: 'pending', draw: null, gift: null },
+        id: out.participantId, name: 'Bob', funFact: 'likes tea', isHost: false, claimed: false,
       });
-      const token = tokenOf(store, r.c, out.participantId);
-      assert.notEqual(token, r.hostToken);
-      assert.deepEqual(store.authenticate(r.c, token), { role: 'participant', participantId: out.participantId });
+      assert.notEqual(out.token, r.hostToken);
+      assert.deepEqual(store.authenticate(r.c, out.token), { role: 'participant', participantId: out.participantId });
       assert.equal(store.participantName(r.c, out.participantId), 'Bob');
     });
 
-    it('error precedence: NOT_FOUND, FORBIDDEN, ALREADY_DRAWN, SESSION_FULL, NAME_TAKEN, EMAIL_TAKEN', () => {
+    it('error precedence: NOT_FOUND, ALREADY_DRAWN, SESSION_FULL, NAME_TAKEN', () => {
       const store = make({ maxParticipants: 3 });
-      throwsCode(() => store.invite('NOPE-123', 'x', person('Bob')), 'NOT_FOUND');
+      throwsCode(() => store.join('NOPE-123', person('Bob')), 'NOT_FOUND');
 
       const drawn = room(store, { names: ['Bob', 'Cy'] });
-      throwsCode(() => store.invite(drawn.c, drawn.guests[0].token, person('Bob')), 'FORBIDDEN');
-      throwsCode(() => store.invite(drawn.c, 'garbage', person('Zed')), 'FORBIDDEN');
       store.draw(drawn.c, drawn.hostToken);
-      throwsCode(() => store.invite(drawn.c, drawn.guests[0].token, person('Bob')), 'FORBIDDEN');
-      throwsCode(() => store.invite(drawn.c, drawn.hostToken, person('Bob')), 'ALREADY_DRAWN');
+      throwsCode(() => store.join(drawn.c, person('Zed')), 'ALREADY_DRAWN');
 
       const full = room(store, { names: ['Bob', 'Cy'] });
-      throwsCode(() => store.invite(full.c, full.hostToken, person('Bob')), 'SESSION_FULL');
+      throwsCode(() => store.join(full.c, person('Di')), 'SESSION_FULL');
 
       const open = room(store, { names: ['Bob'] });
-      throwsCode(() => store.invite(open.c, open.hostToken, person('Bob')), 'NAME_TAKEN');
-      throwsCode(() => store.invite(open.c, open.hostToken, { ...person('Bob'), email: 'cy@example.com', emailKey: 'cy@example.com' }), 'NAME_TAKEN');
-      throwsCode(() => store.invite(open.c, open.hostToken, { ...person('Cy'), email: 'BOB@example.com', emailKey: 'bob@example.com' }), 'EMAIL_TAKEN');
+      throwsCode(() => store.join(open.c, person('Bob')), 'NAME_TAKEN');
+      throwsCode(() => store.join(open.c, person('BOB')), 'NAME_TAKEN');
     });
 
-    it('the host name and email are taken when the host participates', () => {
+    it('the host name is taken when the host participates', () => {
       const store = make();
       const r = room(store);
-      throwsCode(() => store.invite(r.c, r.hostToken, { ...person('Host'), email: 'other@example.com', emailKey: 'other@example.com' }), 'NAME_TAKEN');
-      throwsCode(() => store.invite(r.c, r.hostToken, { ...person('Other'), email: 'host@example.com', emailKey: 'host@example.com' }), 'EMAIL_TAKEN');
+      throwsCode(() => store.join(r.c, person('Host')), 'NAME_TAKEN');
+      throwsCode(() => store.join(r.c, person('host')), 'NAME_TAKEN');
     });
 
-    it("an opted-out host's name and email are free", () => {
+    it("an opted-out host's name is free", () => {
       const store = make();
       const r = room(store, { participate: false });
-      store.invite(r.c, r.hostToken, person('Host'));
+      store.join(r.c, person('Host'));
       assert.equal(store.hostView(r.c).participants.length, 1);
     });
 
     it('SESSION_FULL counts a participating host', () => {
       const store = make({ maxParticipants: 2 });
       const r = room(store, { names: ['Bob'] });
-      throwsCode(() => store.invite(r.c, r.hostToken, person('Cy')), 'SESSION_FULL');
+      throwsCode(() => store.join(r.c, person('Cy')), 'SESSION_FULL');
       assert.equal(store.hostView(r.c).participants.length, 2);
-    });
-  });
-
-  describe('resendInvite', () => {
-    it('marks the invite pending again and emits invited, in every stage', () => {
-      for (const stage of STAGES) {
-        const store = make();
-        const r = room(store, { names: ['Bob', 'Cy'] });
-        const bob = r.guests[0].participantId;
-        store.markDelivery(r.c, { kind: 'invite', participantId: bob, status: 'failed' });
-        toStage(store, r, stage);
-        events.length = 0;
-        store.resendInvite(r.c, r.hostToken, bob);
-        assert.deepEqual(events, [
-          { type: 'invited', code: r.c, participantId: bob },
-          { type: 'participants_changed', code: r.c },
-        ], stage);
-        assert.equal(store.hostView(r.c).participants.find((p) => p.id === bob).delivery.invite, 'pending');
-      }
-    });
-
-    it('errors: NOT_FOUND, FORBIDDEN, UNKNOWN_PARTICIPANT, and the host has no invite', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob'] });
-      throwsCode(() => store.resendInvite('NOPE-123', r.hostToken, r.guests[0].participantId), 'NOT_FOUND');
-      throwsCode(() => store.resendInvite(r.c, r.guests[0].token, r.guests[0].participantId), 'FORBIDDEN');
-      throwsCode(() => store.resendInvite(r.c, r.hostToken, 'nobody'), 'UNKNOWN_PARTICIPANT');
-      events.length = 0;
-      throwsCode(() => store.resendInvite(r.c, r.hostToken, r.hostPid), 'INVALID_INPUT');
-      assert.deepEqual(events, []);
     });
   });
 
@@ -252,120 +209,8 @@ describe('store', () => {
     throwsCode(() => store.authenticate('NOPE-123', a.hostToken), 'NOT_FOUND');
   });
 
-  describe('setFunFact', () => {
-    it('a guest and a participating host change their own fun fact while waiting', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob'] });
-      events.length = 0;
-      store.setFunFact(r.c, r.guests[0].token, 'juggles');
-      store.setFunFact(r.c, r.hostToken, 'sings');
-      assert.deepEqual(events, [{ type: 'participants_changed', code: r.c }, { type: 'participants_changed', code: r.c }]);
-      const facts = Object.fromEntries(store.hostView(r.c).participants.map((p) => [p.name, p.funFact]));
-      assert.deepEqual(facts, { Host: 'sings', Bob: 'juggles' });
-    });
-
-    it('an unchanged fun fact emits nothing', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob'] });
-      events.length = 0;
-      store.setFunFact(r.c, r.guests[0].token, 'fact Bob');
-      assert.deepEqual(events, []);
-    });
-
-    it('only participants can set one', () => {
-      const store = make();
-      const r = room(store, { participate: false, names: ['Bob'] });
-      throwsCode(() => store.setFunFact(r.c, r.hostToken, 'x'), 'NOT_PARTICIPANT');
-      throwsCode(() => store.setFunFact(r.c, 'garbage', 'x'), 'NOT_PARTICIPANT');
-      throwsCode(() => store.setFunFact('NOPE-123', r.guests[0].token, 'x'), 'NOT_FOUND');
-    });
-
-    it('fun facts lock at the draw, in every later stage', () => {
-      for (const stage of STAGES.slice(1)) {
-        const store = make();
-        const r = room(store, { names: ['Bob', 'Cy'] });
-        toStage(store, r, stage);
-        throwsCode(() => store.setFunFact(r.c, r.guests[0].token, 'late'), 'FUN_FACT_LOCKED');
-        throwsCode(() => store.setFunFact(r.c, 'garbage', 'late'), 'NOT_PARTICIPANT');
-        assert.equal(store.hostView(r.c).participants.find((p) => p.name === 'Bob').funFact, 'fact Bob');
-      }
-    });
-  });
-
-  describe('markOpened', () => {
-    it('marks a participant opened once, emitting only the first time', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob'] });
-      const bob = r.guests[0].participantId;
-      events.length = 0;
-      store.markOpened(r.c, bob);
-      store.markOpened(r.c, bob);
-      assert.deepEqual(events, [{ type: 'participants_changed', code: r.c }]);
-      assert.equal(store.hostView(r.c).participants.find((p) => p.id === bob).opened, true);
-    });
-
-    it('an unknown participant is ignored; an unknown session is NOT_FOUND', () => {
-      const store = make();
-      const r = room(store);
-      events.length = 0;
-      store.markOpened(r.c, 'nobody');
-      assert.deepEqual(events, []);
-      throwsCode(() => store.markOpened('NOPE-123', r.hostPid), 'NOT_FOUND');
-    });
-  });
-
-  describe('markDelivery', () => {
-    it('updates the organiser email status, emitting only on change', () => {
-      const store = make();
-      const r = room(store);
-      events.length = 0;
-      store.markDelivery(r.c, { kind: 'organiser', status: 'sent' });
-      store.markDelivery(r.c, { kind: 'organiser', status: 'sent' });
-      assert.deepEqual(events, [{ type: 'participants_changed', code: r.c }]);
-      assert.equal(store.hostView(r.c).organiser.delivery, 'sent');
-    });
-
-    it('updates each participant email kind, emitting only on change', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob'] });
-      const bob = r.guests[0].participantId;
-      events.length = 0;
-      for (const kind of ['invite', 'draw', 'gift']) {
-        store.markDelivery(r.c, { kind, participantId: bob, status: 'failed' });
-        store.markDelivery(r.c, { kind, participantId: bob, status: 'failed' });
-      }
-      assert.equal(events.length, 3);
-      assert.deepEqual(store.hostView(r.c).participants.find((p) => p.id === bob).delivery,
-        { invite: 'failed', draw: 'failed', gift: 'failed' });
-    });
-
-    it('a participant removed while a message was in flight is ignored', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob'] });
-      const bob = r.guests[0].participantId;
-      store.removeParticipant(r.c, r.hostToken, bob);
-      events.length = 0;
-      store.markDelivery(r.c, { kind: 'invite', participantId: bob, status: 'sent' });
-      store.markDelivery(r.c, { kind: 'invite', status: 'sent' });
-      assert.deepEqual(events, []);
-    });
-
-    it('unknown kinds and statuses are programming errors', () => {
-      const store = make();
-      const r = room(store);
-      assert.throws(() => store.markDelivery(r.c, { kind: 'sms', status: 'sent' }), RangeError);
-      assert.throws(() => store.markDelivery(r.c, { kind: 'organiser', status: 'delivered' }), RangeError);
-      assert.throws(() => store.markDelivery(r.c, {}), RangeError);
-    });
-
-    it('an unknown session is NOT_FOUND', () => {
-      const store = make();
-      throwsCode(() => store.markDelivery('NOPE-123', { kind: 'organiser', status: 'sent' }), 'NOT_FOUND');
-    });
-  });
-
   describe('removeParticipant', () => {
-    it('removes, emits removed then participants_changed, and frees the name and email', () => {
+    it('removes, emits removed then participants_changed, and frees the name', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       events.length = 0;
@@ -378,10 +223,10 @@ describe('store', () => {
       assert.deepEqual(store.hostView(r.c).participants.map((p) => p.name), ['Host', 'Cy']);
       assert.equal(store.authenticate(r.c, bob.token), null);
       assert.equal(store.participantName(r.c, bob.participantId), null);
-      store.invite(r.c, r.hostToken, person('Bob'));
+      store.join(r.c, person('Bob'));
     });
 
-    it('errors: NOT_FOUND, FORBIDDEN, UNKNOWN_PARTICIPANT, CANNOT_REMOVE_HOST, ALREADY_DRAWN', () => {
+    it('errors: NOT_FOUND, FORBIDDEN, ALREADY_DRAWN, UNKNOWN_PARTICIPANT, CANNOT_REMOVE_HOST', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       throwsCode(() => store.removeParticipant('NOPE-123', r.hostToken, 'x'), 'NOT_FOUND');
@@ -402,7 +247,7 @@ describe('store', () => {
       const store = make();
       const ok = room(store, { names: ['Bob', 'Cy'] });
       store.draw(ok.c, ok.hostToken);
-      assert.equal(store.hostView(ok.c).state, 'submitting');
+      assert.equal(store.hostView(ok.c).state, 'drawn');
 
       const few = room(store, { participate: false, names: ['Bob', 'Cy'] });
       throwsCode(() => store.draw(few.c, few.hostToken), 'TOO_FEW');
@@ -410,7 +255,7 @@ describe('store', () => {
 
       const enough = room(store, { participate: false, names: ['Bob', 'Cy', 'Di'] });
       store.draw(enough.c, enough.hostToken);
-      assert.equal(store.hostView(enough.c).state, 'submitting');
+      assert.equal(store.hostView(enough.c).state, 'drawn');
     });
 
     it('check order: NOT_FOUND, FORBIDDEN, ALREADY_DRAWN, TOO_FEW', () => {
@@ -422,59 +267,36 @@ describe('store', () => {
       const full = room(store, { names: ['Bob', 'Cy'] });
       store.draw(full.c, full.hostToken);
       throwsCode(() => store.draw(full.c, full.guests[0].token), 'FORBIDDEN');
-      for (const stage of ['submitting', 'presenting', 'concluded']) {
+      for (const stage of ['drawn', 'opened', 'delivered']) {
         const r = room(store, { names: ['Bob', 'Cy'] });
         toStage(store, r, stage);
         throwsCode(() => store.draw(r.c, r.hostToken), 'ALREADY_DRAWN');
       }
     });
 
-    it('emits drawn after the state, assignments and gifts are set', () => {
+    it('emits drawn after the state and assignments are set', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       events.length = 0;
       let atEmit;
       store.on((e) => {
-        if (e.type === 'drawn') atEmit = { state: store.hostView(r.c).state, result: store.resultFor(r.c, r.hostPid), gifts: store.exportSession(r.c).gifts.length };
+        if (e.type === 'drawn') atEmit = { state: store.hostView(r.c).state, match: store.matchFor(r.c, r.hostPid) };
       });
       store.draw(r.c, r.hostToken);
       assert.deepEqual(events, [{ type: 'drawn', code: r.c }]);
-      assert.equal(atEmit.state, 'submitting');
-      assert.ok(atEmit.result);
-      assert.equal(atEmit.gifts, 3);
+      assert.equal(atEmit.state, 'drawn');
+      assert.ok(atEmit.match);
     });
 
     it('a second draw gives ALREADY_DRAWN and changes nothing', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy', 'Di'] });
       store.draw(r.c, r.hostToken);
-      const before = snapshot(store, r.c);
-      const giftsBefore = store.exportSession(r.c).gifts;
+      const before = store.exportSession(r.c);
       events.length = 0;
       throwsCode(() => store.draw(r.c, r.hostToken), 'ALREADY_DRAWN');
-      assert.deepEqual(snapshot(store, r.c), before);
-      assert.deepEqual(store.exportSession(r.c).gifts, giftsBefore);
+      assert.deepEqual(store.exportSession(r.c), before);
       assert.deepEqual(events, []);
-    });
-
-    it('marks every draw email pending', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(r.c, r.hostToken);
-      for (const p of store.hostView(r.c).participants) assert.equal(p.delivery.draw, 'pending');
-    });
-
-    it('creates one gift per giver, with its own id unrelated to participant ids', () => {
-      const store = make({ genId: newUuidLike() });
-      const r = room(store, { names: ['Bob', 'Cy', 'Di'] });
-      store.draw(r.c, r.hostToken);
-      const snap = store.exportSession(r.c);
-      const participantIds = new Set(snap.participants.map((p) => p.id));
-      assert.equal(snap.gifts.length, 4);
-      assert.deepEqual(new Set(snap.gifts.map((g) => g.giverId)), participantIds);
-      assert.equal(new Set(snap.gifts.map((g) => g.id)).size, 4);
-      for (const g of snap.gifts) assert.ok(!participantIds.has(g.id));
-      assert.equal(snap.giftOrder, null);
     });
 
     it('an opted-out host never appears as giver or receiver', () => {
@@ -484,13 +306,13 @@ describe('store', () => {
       const names = new Set(['Bob', 'Cy', 'Di', 'Ed']);
       assert.equal(store.hostView(r.c).participants.some((p) => p.isHost), false);
       for (const g of r.guests) {
-        const res = store.resultFor(r.c, g.participantId);
-        assert.ok(names.has(res.assignedName));
-        assert.notEqual(res.assignedName, g.name);
+        const match = store.matchFor(r.c, g.participantId);
+        assert.ok(names.has(match.assignedName));
+        assert.notEqual(match.assignedName, g.name);
       }
     });
 
-    it('resultFor is correct for every participant', () => {
+    it('matchFor is correct for every participant', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy', 'Di', 'Ed'] });
       const funFacts = new Map([['Host', 'hf'], ...r.guests.map((g) => [g.name, `fact ${g.name}`])]);
@@ -498,38 +320,35 @@ describe('store', () => {
       const view = store.hostView(r.c).participants;
       const received = new Set();
       for (const p of view) {
-        const res = store.resultFor(r.c, p.id);
-        assert.notEqual(res.assignedName, p.name);
-        assert.equal(res.assignedFunFact, funFacts.get(res.assignedName));
-        received.add(res.assignedName);
+        const match = store.matchFor(r.c, p.id);
+        assert.notEqual(match.assignedName, p.name);
+        assert.equal(match.assignedFunFact, funFacts.get(match.assignedName));
+        received.add(match.assignedName);
       }
       assert.equal(received.size, view.length);
     });
   });
 
-  describe('resultFor and participantName', () => {
-    it('no result while waiting; the same result in every later stage', () => {
+  describe('matchFor', () => {
+    it('no match while waiting; the same match in every later stage', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      assert.equal(store.resultFor(r.c, r.hostPid), null);
-      store.draw(r.c, r.hostToken);
-      const result = store.resultFor(r.c, r.hostPid);
-      assert.ok(result);
-      store.closeSubmissions(r.c, r.hostToken);
-      assert.deepEqual(store.resultFor(r.c, r.hostPid), result);
-      store.closePresentation(r.c, r.hostToken);
-      assert.deepEqual(store.resultFor(r.c, r.hostPid), result);
+      assert.equal(store.matchFor(r.c, r.hostPid), null);
+      toStage(store, r, 'drawn');
+      const match = store.matchFor(r.c, r.hostPid);
+      assert.ok(match);
+      toStage(store, r, 'opened');
+      assert.deepEqual(store.matchFor(r.c, r.hostPid), match);
+      toStage(store, r, 'delivered');
+      assert.deepEqual(store.matchFor(r.c, r.hostPid), match);
     });
 
     it('null for unknown participants, NOT_FOUND for unknown sessions', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       store.draw(r.c, r.hostToken);
-      assert.equal(store.resultFor(r.c, 'nobody'), null);
-      assert.equal(store.participantName(r.c, 'nobody'), null);
-      assert.equal(store.participantName('NOPE-123', r.hostPid), null);
-      throwsCode(() => store.resultFor('NOPE-123', r.hostPid), 'NOT_FOUND');
-      assert.equal(store.participantName(r.c, r.hostPid), 'Host');
+      assert.equal(store.matchFor(r.c, 'nobody'), null);
+      throwsCode(() => store.matchFor('NOPE-123', r.hostPid), 'NOT_FOUND');
     });
 
     it('null for a participant removed before the draw', () => {
@@ -537,114 +356,362 @@ describe('store', () => {
       const r = room(store, { names: ['Bob', 'Cy', 'Di'] });
       store.removeParticipant(r.c, r.hostToken, r.guests[0].participantId);
       store.draw(r.c, r.hostToken);
-      assert.equal(store.resultFor(r.c, r.guests[0].participantId), null);
+      assert.equal(store.matchFor(r.c, r.guests[0].participantId), null);
     });
   });
 
-  describe('closeSubmissions', () => {
-    it('moves to presenting, fixes a shuffled gift order and emits submissions_closed', () => {
+  describe('writeGift', () => {
+    it('a participant writes their gift text and emits gift_written', () => {
       const store = make();
-      const r = room(store, { names: ['Bob', 'Cy', 'Di'] });
+      const r = room(store, { names: ['Bob', 'Cy'] });
       store.draw(r.c, r.hostToken);
       events.length = 0;
-      store.closeSubmissions(r.c, r.hostToken);
-      assert.deepEqual(events, [{ type: 'submissions_closed', code: r.c }]);
-      const snap = store.exportSession(r.c);
-      assert.equal(snap.state, 'presenting');
-      assert.deepEqual([...snap.giftOrder].sort(), snap.gifts.map((g) => g.id).sort());
-      store.closePresentation(r.c, r.hostToken);
-      assert.deepEqual(store.exportSession(r.c).giftOrder, snap.giftOrder);
+      store.writeGift(r.c, r.guests[0].token, 'a coffee mug');
+      assert.deepEqual(events, [{ type: 'gift_written', code: r.c }]);
+      const exported = store.exportSession(r.c);
+      const bobGift = exported.gifts.find((g) => g.giverId === r.guests[0].participantId);
+      assert.equal(bobGift.text, 'a coffee mug');
+      assert.equal(bobGift.opened, false);
     });
 
-    it('the order is shuffled, not the order the gifts were created in', () => {
+    it('rewriting a gift updates the text but keeps the same id', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      store.draw(r.c, r.hostToken);
+      store.writeGift(r.c, r.guests[0].token, 'first');
+      const exported = store.exportSession(r.c);
+      const id1 = exported.gifts.find((g) => g.giverId === r.guests[0].participantId).id;
+      store.writeGift(r.c, r.guests[0].token, 'second');
+      const exported2 = store.exportSession(r.c);
+      const id2 = exported2.gifts.find((g) => g.giverId === r.guests[0].participantId).id;
+      assert.equal(id1, id2);
+      assert.equal(exported2.gifts.find((g) => g.giverId === r.guests[0].participantId).text, 'second');
+    });
+
+    it('errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE', () => {
+      const store = make();
+      throwsCode(() => store.writeGift('NOPE-123', 'x', 'gift'), 'NOT_FOUND');
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      throwsCode(() => store.writeGift(r.c, r.guests[0].token, 'gift'), 'WRONG_STAGE');
+      toStage(store, r, 'drawn');
+      throwsCode(() => store.writeGift(r.c, 'garbage', 'gift'), 'FORBIDDEN');
+      store.writeGift(r.c, r.guests[0].token, 'gift');
+      toStage(store, r, 'opened');
+      throwsCode(() => store.writeGift(r.c, r.guests[0].token, 'gift'), 'WRONG_STAGE');
+      toStage(store, r, 'delivered');
+      throwsCode(() => store.writeGift(r.c, r.guests[0].token, 'gift'), 'WRONG_STAGE');
+    });
+  });
+
+  describe('openPresents', () => {
+    it('moves to opened, sets boardOrder and emits opened', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      store.draw(r.c, r.hostToken);
+      for (const g of r.guests) store.writeGift(r.c, g.token, `gift from ${g.name}`);
+      store.writeGift(r.c, r.hostToken, 'gift from host');
+      events.length = 0;
+      store.openPresents(r.c, r.hostToken);
+      assert.deepEqual(events, [{ type: 'opened', code: r.c }]);
+      const exported = store.exportSession(r.c);
+      assert.equal(exported.state, 'opened');
+      assert.equal(exported.boardOrder.length, 3);
+      assert.deepEqual([...exported.boardOrder].sort(), exported.gifts.map((g) => g.giverId).sort());
+    });
+
+    it('the boardOrder is shuffled, not the insertion order', () => {
       let reordered = 0;
       for (let seed = 1; seed <= 20; seed++) {
         const store = make({ randomInt: seededRandomInt(seed) });
         const r = room(store, { names: ['Bob', 'Cy', 'Di', 'Ed', 'Fi'] });
         store.draw(r.c, r.hostToken);
-        store.closeSubmissions(r.c, r.hostToken);
-        const { gifts, giftOrder } = store.exportSession(r.c);
-        if (giftOrder.join() !== gifts.map((g) => g.id).join()) reordered++;
+        for (const g of r.guests) store.writeGift(r.c, g.token, `gift from ${g.name}`);
+        store.writeGift(r.c, r.hostToken, 'gift from host');
+        store.openPresents(r.c, r.hostToken);
+        const { gifts, boardOrder } = store.exportSession(r.c);
+        if (boardOrder.join() !== gifts.map((g) => g.giverId).join()) reordered++;
       }
       assert.ok(reordered > 0);
     });
 
-    it('errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE', () => {
+    it('errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE, GIFTS_MISSING', () => {
       const store = make();
-      throwsCode(() => store.closeSubmissions('NOPE-123', 'x'), 'NOT_FOUND');
-      for (const stage of ['waiting', 'presenting', 'concluded']) {
-        const r = room(store, { names: ['Bob', 'Cy'] });
-        toStage(store, r, stage);
-        throwsCode(() => store.closeSubmissions(r.c, r.guests[0].token), 'FORBIDDEN');
-        throwsCode(() => store.closeSubmissions(r.c, r.hostToken), 'WRONG_STAGE');
-        assert.equal(store.hostView(r.c).state, stage);
-      }
+      throwsCode(() => store.openPresents('NOPE-123', 'x'), 'NOT_FOUND');
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      throwsCode(() => store.openPresents(r.c, r.hostToken), 'WRONG_STAGE');
+      store.draw(r.c, r.hostToken);
+      throwsCode(() => store.openPresents(r.c, r.guests[0].token), 'FORBIDDEN');
+      throwsCode(() => store.openPresents(r.c, r.hostToken), 'GIFTS_MISSING');
+      store.writeGift(r.c, r.guests[0].token, 'gift');
+      throwsCode(() => store.openPresents(r.c, r.hostToken), 'GIFTS_MISSING');
+      store.writeGift(r.c, r.guests[1].token, 'gift');
+      store.writeGift(r.c, r.hostToken, 'gift');
+      store.openPresents(r.c, r.hostToken);
+      throwsCode(() => store.openPresents(r.c, r.hostToken), 'WRONG_STAGE');
     });
   });
 
-  describe('closePresentation', () => {
-    it('concludes: every gift email pending, emits concluded', () => {
+  describe('unwrapGift', () => {
+    it('marks a gift opened and emits gift_unwrapped', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      toStage(store, r, 'presenting');
+      toStage(store, r, 'opened');
+      const giftId = store.exportSession(r.c).gifts[0].id;
       events.length = 0;
-      store.closePresentation(r.c, r.hostToken);
-      assert.deepEqual(events, [{ type: 'concluded', code: r.c }]);
-      const view = store.hostView(r.c);
-      assert.equal(view.state, 'concluded');
-      for (const p of view.participants) assert.equal(p.delivery.gift, 'pending');
+      store.unwrapGift(r.c, r.hostToken, giftId);
+      assert.deepEqual(events, [{ type: 'gift_unwrapped', code: r.c }]);
+      const exported = store.exportSession(r.c);
+      assert.equal(exported.gifts.find((g) => g.id === giftId).opened, true);
     });
 
-    it('errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE', () => {
+    it('unwrapping an already-opened gift is idempotent', () => {
       const store = make();
-      throwsCode(() => store.closePresentation('NOPE-123', 'x'), 'NOT_FOUND');
-      for (const stage of ['waiting', 'submitting', 'concluded']) {
-        const r = room(store, { names: ['Bob', 'Cy'] });
-        toStage(store, r, stage);
-        throwsCode(() => store.closePresentation(r.c, r.guests[0].token), 'FORBIDDEN');
-        throwsCode(() => store.closePresentation(r.c, r.hostToken), 'WRONG_STAGE');
-        assert.equal(store.hostView(r.c).state, stage);
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'opened');
+      const giftId = store.exportSession(r.c).gifts[0].id;
+      store.unwrapGift(r.c, r.hostToken, giftId);
+      events.length = 0;
+      store.unwrapGift(r.c, r.hostToken, giftId);
+      assert.deepEqual(events, []);
+      const exported = store.exportSession(r.c);
+      assert.equal(exported.gifts.find((g) => g.id === giftId).opened, true);
+    });
+
+    it('errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE, UNKNOWN_GIFT', () => {
+      const store = make();
+      throwsCode(() => store.unwrapGift('NOPE-123', 'x', 'id1'), 'NOT_FOUND');
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      throwsCode(() => store.unwrapGift(r.c, r.hostToken, 'id1'), 'WRONG_STAGE');
+      toStage(store, r, 'drawn');
+      throwsCode(() => store.unwrapGift(r.c, r.hostToken, 'id1'), 'WRONG_STAGE');
+      toStage(store, r, 'opened');
+      throwsCode(() => store.unwrapGift(r.c, r.guests[0].token, 'id1'), 'FORBIDDEN');
+      throwsCode(() => store.unwrapGift(r.c, r.hostToken, 'nope'), 'UNKNOWN_GIFT');
+      toStage(store, r, 'delivered');
+      const giftId = store.exportSession(r.c).gifts[0].id;
+      throwsCode(() => store.unwrapGift(r.c, r.hostToken, giftId), 'WRONG_STAGE');
+    });
+  });
+
+  describe('deliver', () => {
+    it('moves to delivered and emits delivered', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'opened');
+      const exported = store.exportSession(r.c);
+      for (const gift of exported.gifts) store.unwrapGift(r.c, r.hostToken, gift.id);
+      events.length = 0;
+      store.deliver(r.c, r.hostToken);
+      assert.deepEqual(events, [{ type: 'delivered', code: r.c }]);
+      assert.equal(store.hostView(r.c).state, 'delivered');
+    });
+
+    it('errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE, NOT_ALL_OPENED', () => {
+      const store = make();
+      throwsCode(() => store.deliver('NOPE-123', 'x'), 'NOT_FOUND');
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      throwsCode(() => store.deliver(r.c, r.hostToken), 'WRONG_STAGE');
+      toStage(store, r, 'drawn');
+      throwsCode(() => store.deliver(r.c, r.hostToken), 'WRONG_STAGE');
+      toStage(store, r, 'opened');
+      throwsCode(() => store.deliver(r.c, r.guests[0].token), 'FORBIDDEN');
+      throwsCode(() => store.deliver(r.c, r.hostToken), 'NOT_ALL_OPENED');
+      const gifts = store.exportSession(r.c).gifts;
+      store.unwrapGift(r.c, r.hostToken, gifts[0].id);
+      throwsCode(() => store.deliver(r.c, r.hostToken), 'NOT_ALL_OPENED');
+      store.unwrapGift(r.c, r.hostToken, gifts[1].id);
+      store.unwrapGift(r.c, r.hostToken, gifts[2].id);
+      store.deliver(r.c, r.hostToken);
+      throwsCode(() => store.deliver(r.c, r.hostToken), 'WRONG_STAGE');
+    });
+  });
+
+  describe('claimGift', () => {
+    it('a participant claims their gift text, first claim emits gift_claimed', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'delivered');
+      events.length = 0;
+      const claimed1 = store.claimGift(r.c, r.guests[0].token);
+      assert.deepEqual(events, [{ type: 'gift_claimed', code: r.c, participantId: r.guests[0].participantId }]);
+      assert.ok(typeof claimed1.text === 'string');
+      const claimed2 = store.claimGift(r.c, r.guests[0].token);
+      assert.deepEqual(events, [{ type: 'gift_claimed', code: r.c, participantId: r.guests[0].participantId }]);
+      assert.equal(claimed2.text, claimed1.text);
+    });
+
+    it('errors: NOT_FOUND, FORBIDDEN, NOT_DELIVERED', () => {
+      const store = make();
+      throwsCode(() => store.claimGift('NOPE-123', 'x'), 'NOT_FOUND');
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      throwsCode(() => store.claimGift(r.c, r.guests[0].token), 'NOT_DELIVERED');
+      toStage(store, r, 'drawn');
+      throwsCode(() => store.claimGift(r.c, r.guests[0].token), 'NOT_DELIVERED');
+      toStage(store, r, 'opened');
+      throwsCode(() => store.claimGift(r.c, r.guests[0].token), 'NOT_DELIVERED');
+      toStage(store, r, 'delivered');
+      throwsCode(() => store.claimGift(r.c, 'garbage'), 'FORBIDDEN');
+    });
+  });
+
+  describe('ownGift', () => {
+    it('null until delivered, then {claimed, text if claimed}', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      assert.equal(store.ownGift(r.c, r.guests[0].participantId), null);
+      toStage(store, r, 'drawn');
+      assert.equal(store.ownGift(r.c, r.guests[0].participantId), null);
+      toStage(store, r, 'opened');
+      assert.equal(store.ownGift(r.c, r.guests[0].participantId), null);
+      toStage(store, r, 'delivered');
+      const before = store.ownGift(r.c, r.guests[0].participantId);
+      assert.deepEqual(before, { claimed: false, text: null });
+      store.claimGift(r.c, r.guests[0].token);
+      const after = store.ownGift(r.c, r.guests[0].participantId);
+      assert.equal(after.claimed, true);
+      assert.ok(typeof after.text === 'string');
+    });
+
+    it('NOT_FOUND for unknown sessions', () => {
+      const store = make();
+      throwsCode(() => store.ownGift('NOPE-123', 'pid1'), 'NOT_FOUND');
+    });
+  });
+
+  describe('board', () => {
+    it('empty while waiting and delivered', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      assert.deepEqual(store.board(r.c), []);
+      toStage(store, r, 'delivered');
+      assert.deepEqual(store.board(r.c), []);
+    });
+
+    it('during drawn: gifts sorted by id, text hidden', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      store.draw(r.c, r.hostToken);
+      store.writeGift(r.c, r.guests[0].token, 'gift A');
+      store.writeGift(r.c, r.guests[1].token, 'gift B');
+      store.writeGift(r.c, r.hostToken, 'gift C');
+      const board = store.board(r.c);
+      assert.equal(board.length, 3);
+      for (const box of board) {
+        assert.ok(box.id);
+        assert.equal(box.opened, false);
+        assert.equal(box.text, null);
       }
+      const ids = board.map((b) => b.id);
+      assert.deepEqual(ids, [...ids].sort());
+    });
+
+    it('during opened: gifts in boardOrder, text shown when opened', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'opened');
+      const exported = store.exportSession(r.c);
+      const board1 = store.board(r.c);
+      assert.equal(board1.length, 3);
+      assert.deepEqual(board1.map((b) => b.id), exported.boardOrder.map((giverId) => exported.gifts.find((g) => g.giverId === giverId).id));
+      for (const box of board1) {
+        assert.equal(box.opened, false);
+        assert.equal(box.text, null);
+      }
+      store.unwrapGift(r.c, r.hostToken, board1[0].id);
+      const board2 = store.board(r.c);
+      assert.equal(board2[0].opened, true);
+      assert.ok(typeof board2[0].text === 'string');
+      assert.equal(board2[1].opened, false);
+      assert.equal(board2[1].text, null);
+    });
+
+    it('NOT_FOUND for unknown sessions', () => {
+      const store = make();
+      throwsCode(() => store.board('NOPE-123'), 'NOT_FOUND');
+    });
+  });
+
+  describe('hostView', () => {
+    it('state, expected, participants with claimed flags', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      const view1 = store.hostView(r.c);
+      assert.equal(view1.state, 'waiting');
+      assert.equal(view1.expected, 3);
+      assert.equal(view1.participants.length, 3);
+      store.draw(r.c, r.hostToken);
+      const view2 = store.hostView(r.c);
+      assert.equal(view2.state, 'drawn');
+      assert.equal(view2.expected, 3);
+      store.writeGift(r.c, r.guests[0].token, 'gift');
+      const view3 = store.hostView(r.c);
+      assert.equal(view3.expected, 2);
+      toStage(store, r, 'delivered');
+      const view4 = store.hostView(r.c);
+      assert.equal(view4.state, 'delivered');
+      assert.equal(view4.participants.every((p) => p.claimed === false), true);
+      store.claimGift(r.c, r.guests[0].token);
+      const view5 = store.hostView(r.c);
+      const bob = view5.participants.find((p) => p.id === r.guests[0].participantId);
+      assert.equal(bob.claimed, true);
+    });
+
+    it('never carries tokens, keys or assignments, and returns copies', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      store.draw(r.c, r.hostToken);
+      const view = store.hostView(r.c);
+      const json = JSON.stringify(view);
+      for (const key of ['token', 'nameKey', 'assignedTo']) assert.ok(!json.includes(key), key);
+      for (const p of view.participants) {
+        assert.deepEqual(Object.keys(p).sort(), ['claimed', 'funFact', 'id', 'isHost', 'name']);
+      }
+      view.participants[0].name = 'x';
+      const again = store.hostView(r.c);
+      assert.notEqual(again.participants[0].name, 'x');
+      throwsCode(() => store.hostView('NOPE-123'), 'NOT_FOUND');
+    });
+  });
+
+  describe('eventOf', () => {
+    it('returns a copy of event settings', () => {
+      const store = make();
+      const event = { name: 'Office party', theme: 'celebration', banner: 'party' };
+      const out = store.createSession(hostInput({ event }));
+      const event1 = store.eventOf(out.code);
+      assert.deepEqual(event1, event);
+      event1.name = 'changed';
+      const event2 = store.eventOf(out.code);
+      assert.equal(event2.name, 'Office party');
+    });
+
+    it('NOT_FOUND for unknown sessions', () => {
+      const store = make();
+      throwsCode(() => store.eventOf('NOPE-123'), 'NOT_FOUND');
+    });
+  });
+
+  describe('participantName', () => {
+    it('returns name for valid participant, null otherwise', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      assert.equal(store.participantName(r.c, r.hostPid), 'Host');
+      assert.equal(store.participantName(r.c, r.guests[0].participantId), 'Bob');
+      assert.equal(store.participantName(r.c, 'nobody'), null);
+      assert.equal(store.participantName('NOPE-123', r.hostPid), null);
     });
   });
 
   describe('close', () => {
-    it('while waiting: removes the session, emits closed(host) and clears the timer', () => {
+    it('removes the session and emits closed(host)', () => {
       const store = make();
       const r = room(store, { names: ['Bob'] });
-      assert.equal(timers.pending(), 1);
       events.length = 0;
       store.close(r.c, r.hostToken);
-      assert.equal(timers.pending(), 0);
       assert.equal(store.size(), 0);
       assert.deepEqual(events, [{ type: 'closed', code: r.c, reason: 'host' }]);
       throwsCode(() => store.hostView(r.c), 'NOT_FOUND');
       throwsCode(() => store.close(r.c, r.hostToken), 'NOT_FOUND');
-    });
-
-    it('closing early, after the draw but before the end, concludes first', () => {
-      for (const stage of ['submitting', 'presenting']) {
-        const store = make();
-        const r = room(store, { names: ['Bob', 'Cy'] });
-        toStage(store, r, stage);
-        events.length = 0;
-        let atConclude;
-        store.on((e) => { if (e.type === 'concluded') atConclude = store.exportSession(r.c); });
-        store.close(r.c, r.hostToken);
-        assert.deepEqual(types(), ['concluded', 'closed'], stage);
-        assert.equal(atConclude.state, 'concluded');
-        for (const p of atConclude.participants) assert.equal(p.delivery.gift, 'pending');
-        assert.equal(store.size(), 0);
-      }
-    });
-
-    it('closing a concluded event does not conclude it again', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob', 'Cy'] });
-      toStage(store, r, 'concluded');
-      events.length = 0;
-      store.close(r.c, r.hostToken);
-      assert.deepEqual(types(), ['closed']);
     });
 
     it('requires the host token', () => {
@@ -656,162 +723,50 @@ describe('store', () => {
     });
   });
 
-  describe('expiry', () => {
-    it('expires at the end date while waiting', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob'] });
-      events.length = 0;
-      timers.advance(LIFETIME - 1);
-      assert.equal(store.size(), 1);
-      assert.deepEqual(events, []);
-      timers.advance(1);
-      assert.equal(store.size(), 0);
-      assert.deepEqual(events, [{ type: 'closed', code: r.c, reason: 'ttl' }]);
-      assert.equal(timers.pending(), 0);
-    });
-
-    it('expiring after the draw concludes first; a concluded event just closes', () => {
-      for (const [stage, expected] of [['submitting', ['concluded', 'closed']], ['presenting', ['concluded', 'closed']], ['concluded', ['closed']]]) {
-        timers = fakeTimers();
-        const store = make();
-        const r = room(store, { names: ['Bob', 'Cy'] });
-        toStage(store, r, stage);
-        events.length = 0;
-        timers.advance(LIFETIME);
-        assert.deepEqual(types(), expected, stage);
-        assert.deepEqual(events.at(-1), { type: 'closed', code: r.c, reason: 'ttl' });
-      }
-    });
-
-    it('is measured from the end date, not from activity', () => {
-      const store = make();
-      const r = room(store);
-      timers.advance(LIFETIME - 10);
-      store.invite(r.c, r.hostToken, person('Bob'));
-      timers.advance(10);
-      assert.equal(store.size(), 0);
-    });
-
-    it('events longer than the timer limit expire on time through re-armed timers', () => {
-      for (const days of [30, 60]) {
-        timers = fakeTimers();
-        const store = make();
-        const r = room(store, { event: eventSettings({ days }) });
-        const endsAt = days * DAY_MS;
-        assert.ok(endsAt > MAX_TIMER_MS);
-        timers.advance(MAX_TIMER_MS);
-        assert.equal(store.size(), 1, `${days} days: still open after the first timer`);
-        assert.equal(timers.pending(), 1);
-        timers.advance(endsAt - MAX_TIMER_MS - 1);
-        assert.equal(store.size(), 1, `${days} days: open 1 ms before the end`);
-        timers.advance(1);
-        assert.equal(store.size(), 0, `${days} days: closed at the end`);
-        assert.deepEqual(events.at(-1), { type: 'closed', code: r.c, reason: 'ttl' });
-        assert.equal(timers.pending(), 0);
-      }
-    });
-
-    it('an expired session is gone: later calls fail NOT_FOUND', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob'] });
-      timers.advance(LIFETIME);
-      const calls = [
-        () => store.invite(r.c, r.hostToken, person('Cy')),
-        () => store.resendInvite(r.c, r.hostToken, r.guests[0].participantId),
-        () => store.authenticate(r.c, r.hostToken),
-        () => store.setFunFact(r.c, r.hostToken, 'x'),
-        () => store.markOpened(r.c, r.hostPid),
-        () => store.markDelivery(r.c, { kind: 'organiser', status: 'sent' }),
-        () => store.hostView(r.c),
-        () => store.draw(r.c, r.hostToken),
-        () => store.closeSubmissions(r.c, r.hostToken),
-        () => store.closePresentation(r.c, r.hostToken),
-        () => store.removeParticipant(r.c, r.hostToken, r.hostPid),
-        () => store.close(r.c, r.hostToken),
-        () => store.resultFor(r.c, r.hostPid),
-      ];
-      for (const call of calls) throwsCode(call, 'NOT_FOUND');
-      assert.equal(store.exportSession(r.c), null);
-    });
-  });
-
-  describe('views', () => {
-    it('hostView never carries tokens, keys or assignments, and returns copies', () => {
-      const store = make();
-      const r = room(store, { names: ['Bob', 'Cy'] });
-      const next = [
-        () => store.draw(r.c, r.hostToken),
-        () => store.closeSubmissions(r.c, r.hostToken),
-        () => store.closePresentation(r.c, r.hostToken),
-      ];
-      for (const stage of STAGES) {
-        const view = store.hostView(r.c);
-        assert.equal(view.state, stage);
-        const json = JSON.stringify(view);
-        for (const key of ['token', 'nameKey', 'emailKey', 'assignedTo', 'giverId']) assert.ok(!json.includes(key), key);
-        for (const p of view.participants) {
-          assert.deepEqual(Object.keys(p).sort(), ['delivery', 'email', 'funFact', 'id', 'isHost', 'name', 'opened']);
-        }
-        next.shift()?.();
-      }
-      const view = store.hostView(r.c);
-      view.event.name = 'x';
-      view.organiser.email = 'x';
-      view.participants[0].delivery.invite = 'x';
-      const again = store.hostView(r.c);
-      assert.equal(again.event.name, 'Office party');
-      assert.equal(again.organiser.email, 'host@example.com');
-      assert.equal(again.participants[0].delivery.invite, null);
-      throwsCode(() => store.hostView('NOPE-123'), 'NOT_FOUND');
-    });
-
+  describe('exportSession and restoreSessions', () => {
     it('exportSession returns the full state as copies, or null', () => {
       const store = make();
       assert.equal(store.exportSession('NOPE-123'), null);
-      const r = room(store, { names: ['Bob', 'Cy'] });
-      toStage(store, r, 'presenting');
-      const snap = store.exportSession(r.c);
-      assert.equal(snap.code, r.c);
-      assert.equal(snap.hostToken, r.hostToken);
-      assert.equal(snap.state, 'presenting');
-      assert.deepEqual(snap.event, eventSettings());
-      assert.deepEqual(snap.host, { name: 'Host', email: 'host@example.com', delivery: 'pending' });
+      const event = { name: 'Office party', theme: 'celebration', banner: 'party' };
+      const created = store.createSession(hostInput({ event }));
+      store.join(created.code, person('Bob', 'fact Bob'));
+      store.join(created.code, person('Cy', 'fact Cy'));
+      store.draw(created.code, created.hostToken);
+      for (const p of store.hostView(created.code).participants) {
+        const token = tokenOf(store, created.code, p.id);
+        store.writeGift(created.code, token, `gift from ${p.name}`);
+      }
+      store.openPresents(created.code, created.hostToken);
+      const snap = store.exportSession(created.code);
+      assert.equal(snap.code, created.code);
+      assert.equal(snap.hostToken, created.hostToken);
+      assert.equal(snap.state, 'opened');
+      assert.deepEqual(snap.event, event);
       assert.equal(snap.participants.length, 3);
-      assert.ok(snap.participants.every((p) => typeof p.token === 'string' && p.assignedTo && p.emailKey));
+      assert.ok(snap.participants.every((p) => typeof p.token === 'string' && p.assignedTo && p.nameKey));
       assert.equal(snap.gifts.length, 3);
-      assert.equal(snap.giftOrder.length, 3);
-      snap.giftOrder.reverse();
-      snap.participants[0].delivery.draw = 'x';
+      assert.equal(snap.boardOrder.length, 3);
+      snap.boardOrder.reverse();
+      snap.participants[0].name = 'x';
       snap.gifts[0].giverId = 'x';
-      const again = store.exportSession(r.c);
-      assert.notDeepEqual(again.giftOrder, snap.giftOrder);
-      assert.equal(again.participants[0].delivery.draw, 'pending');
+      const again = store.exportSession(created.code);
+      assert.notDeepEqual(again.boardOrder, snap.boardOrder);
+      assert.notEqual(again.participants[0].name, 'x');
       assert.notEqual(again.gifts[0].giverId, 'x');
     });
-  });
 
-  describe('restoreSessions', () => {
-    it('rehydrates every stage and arms the timer for the remaining time', () => {
-      for (const stage of STAGES) {
-        timers = fakeTimers();
+    it('restoreSessions rehydrates every stage', () => {
+      for (const stage of ['waiting', 'drawn', 'opened', 'delivered']) {
         const store = make();
         const r = room(store, { names: ['Bob', 'Cy'] });
         toStage(store, r, stage);
-        store.markOpened(r.c, r.guests[0].participantId);
         const snap = store.exportSession(r.c);
-        timers.advance(LIFETIME / 2);
 
         const fresh = make();
-        const { restored, expired } = fresh.restoreSessions([snap]);
+        const restored = fresh.restoreSessions([snap]);
         assert.deepEqual(restored, [r.c]);
-        assert.deepEqual(expired, []);
         assert.deepEqual(fresh.exportSession(r.c), snap, stage);
         assert.deepEqual(fresh.authenticate(r.c, r.hostToken), { role: 'host', participantId: r.hostPid });
-
-        timers.advance(LIFETIME / 2 - 1);
-        assert.equal(fresh.size(), 1);
-        timers.advance(1);
-        assert.equal(fresh.size(), 0);
       }
     });
 
@@ -819,50 +774,30 @@ describe('store', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       store.draw(r.c, r.hostToken);
+      store.writeGift(r.c, r.guests[0].token, 'gift A');
       const fresh = make();
       fresh.restoreSessions([store.exportSession(r.c)]);
-      fresh.closeSubmissions(r.c, r.hostToken);
-      fresh.closePresentation(r.c, r.hostToken);
-      assert.equal(fresh.hostView(r.c).state, 'concluded');
-      assert.deepEqual(fresh.resultFor(r.c, r.hostPid), store.resultFor(r.c, r.hostPid));
-    });
-
-    it('a long remaining time is re-armed after a restore too', () => {
-      const store = make();
-      const r = room(store, { event: eventSettings({ days: 50 }) });
-      const fresh = make();
-      fresh.restoreSessions([store.exportSession(r.c)]);
-      timers.advance(MAX_TIMER_MS);
-      assert.equal(fresh.size(), 1);
-      timers.advance(50 * DAY_MS - MAX_TIMER_MS);
-      assert.equal(fresh.size(), 0);
-    });
-
-    it('reports (and skips) a session whose end date passed while down', () => {
-      const store = make();
-      const r = room(store);
-      const snap = store.exportSession(r.c);
-      timers.advance(LIFETIME);
-
-      const fresh = make();
-      const { restored, expired } = fresh.restoreSessions([snap]);
-      assert.deepEqual(restored, []);
-      assert.deepEqual(expired, [r.c]);
-      assert.equal(fresh.size(), 0);
+      store.writeGift(r.c, r.guests[1].token, 'gift B');
+      store.writeGift(r.c, r.hostToken, 'gift C');
+      fresh.writeGift(r.c, r.guests[1].token, 'gift B');
+      fresh.writeGift(r.c, r.hostToken, 'gift C');
+      fresh.openPresents(r.c, r.hostToken);
+      const gifts = fresh.exportSession(r.c).gifts;
+      for (const g of gifts) fresh.unwrapGift(r.c, r.hostToken, g.id);
+      fresh.deliver(r.c, r.hostToken);
+      assert.equal(fresh.hostView(r.c).state, 'delivered');
+      assert.deepEqual(fresh.matchFor(r.c, r.hostPid), store.matchFor(r.c, r.hostPid));
     });
   });
 
   describe('lifecycle plumbing', () => {
-    it('dispose clears sessions and timers', () => {
+    it('dispose clears sessions', () => {
       const store = make();
       room(store);
       room(store, { participate: false });
-      assert.equal(timers.pending(), 2);
       events.length = 0;
       store.dispose();
       assert.equal(store.size(), 0);
-      assert.equal(timers.pending(), 0);
-      timers.advance(LIFETIME * 2);
       assert.deepEqual(events, []);
     });
 
@@ -872,9 +807,9 @@ describe('store', () => {
       store.on(() => { throw new Error('boom'); });
       store.on((e) => seen.push(e.type));
       const r = room(store);
-      store.invite(r.c, r.hostToken, person('Bob'));
-      assert.deepEqual(seen, ['created', 'invited', 'participants_changed']);
-      assert.equal(listenerErrors.length, 3);
+      store.join(r.c, person('Bob'));
+      assert.deepEqual(seen, ['created', 'participants_changed']);
+      assert.equal(listenerErrors.length, 2);
       assert.equal(listenerErrors[0].message, 'boom');
       assert.equal(store.hostView(r.c).participants.length, 2);
     });
@@ -886,51 +821,17 @@ describe('store', () => {
       const r = room(store);
       seen.length = 0;
       off();
-      store.invite(r.c, r.hostToken, person('Bob'));
+      store.join(r.c, person('Bob'));
       assert.deepEqual(seen, []);
     });
 
-    it('uses the real timers and defaults when not injected', () => {
+    it('uses the real defaults when not injected', () => {
       const store = createStore({ onListenerError() {} });
-      const out = store.createSession(hostInput({ participate: false, event: eventSettings({ now: Date.now() }) }));
+      const out = store.createSession(hostInput({ participate: false }));
       assert.match(out.code, /^[A-Z]{3,10}-\d{3}$/);
       assert.equal(store.size(), 1);
       store.dispose();
       assert.equal(store.size(), 0);
     });
-  });
-});
-
-function newUuidLike() {
-  let n = 0;
-  return () => `00000000-0000-4000-8000-${String(++n).padStart(12, '0')}`;
-}
-
-describe('fakeTimers', () => {
-  it('fires due timers in time order and tracks now and pending', () => {
-    const t = fakeTimers();
-    const fired = [];
-    t.setTimeout(() => fired.push('b'), 20);
-    const a = t.setTimeout(() => fired.push('a'), 10);
-    t.setTimeout(() => fired.push('c'), 30);
-    assert.equal(a.unref(), a);
-    assert.equal(t.pending(), 3);
-    t.advance(25);
-    assert.deepEqual(fired, ['a', 'b']);
-    assert.equal(t.now(), 25);
-    assert.equal(t.pending(), 1);
-    t.advance(5);
-    assert.deepEqual(fired, ['a', 'b', 'c']);
-  });
-
-  it('clearTimeout disarms and nested timers fire within the same advance', () => {
-    const t = fakeTimers();
-    const fired = [];
-    const h = t.setTimeout(() => fired.push('x'), 5);
-    t.clearTimeout(h);
-    t.setTimeout(() => t.setTimeout(() => fired.push('nested'), 5), 5);
-    t.advance(10);
-    assert.deepEqual(fired, ['nested']);
-    assert.equal(t.pending(), 0);
   });
 });

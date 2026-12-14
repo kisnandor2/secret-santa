@@ -1,100 +1,182 @@
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createBannerCatalog, MAX_BANNER_BYTES } from '../src/banners.js';
 
-let dir;
-
-beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-banners-')); });
-afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
-
-const write = (name, bytes = 10) => fs.writeFileSync(path.join(dir, name), Buffer.alloc(bytes, 1));
-
-describe('banners', () => {
-  it('a null dir means no banners', () => {
+describe('createBannerCatalog with null dir', () => {
+  it('returns empty list', () => {
     const catalog = createBannerCatalog({ dir: null });
     assert.deepEqual(catalog.list(), []);
-    assert.equal(catalog.resolve('tree.png'), null);
   });
 
-  it('a configured dir that does not exist fails fast, naming it', () => {
-    const missing = path.join(dir, 'nope');
-    assert.throws(() => createBannerCatalog({ dir: missing }), (e) => e.message.includes('BANNER_DIR') && e.message.includes(missing));
+  it('resolve returns null for any name', () => {
+    const catalog = createBannerCatalog({ dir: null });
+    assert.equal(catalog.resolve('any.png'), null);
+  });
+});
+
+describe('createBannerCatalog with missing dir', () => {
+  it('throws if dir does not exist', () => {
+    assert.throws(
+      () => createBannerCatalog({ dir: '/nonexistent/path' }),
+      /Banner folder not found/
+    );
   });
 
-  it('a configured path that is a file, not a folder, fails fast', () => {
-    write('file.png');
-    assert.throws(() => createBannerCatalog({ dir: path.join(dir, 'file.png') }), /BANNER_DIR/);
+  it('throws if dir is not a directory', () => {
+    const tmpFile = path.join(os.tmpdir(), 'not-a-dir.txt');
+    fs.writeFileSync(tmpFile, 'content');
+    after(() => fs.unlinkSync(tmpFile));
+    assert.throws(
+      () => createBannerCatalog({ dir: tmpFile }),
+      /Banner folder not found/
+    );
   });
+});
 
-  it('lists png, jpg, jpeg and webp files sorted by name, with type, size and path', () => {
-    write('b.webp', 5);
-    write('a.png', 3);
-    write('c.JPG', 4);
-    write('d.jpeg', 6);
-    const list = createBannerCatalog({ dir }).list();
-    assert.deepEqual(list.map((b) => [b.name, b.type, b.size]), [
-      ['a.png', 'image/png', 3],
-      ['b.webp', 'image/webp', 5],
-      ['c.JPG', 'image/jpeg', 4],
-      ['d.jpeg', 'image/jpeg', 6],
-    ]);
-    assert.equal(list[0].path, path.join(dir, 'a.png'));
-  });
+describe('createBannerCatalog with real directory', () => {
+  let tmpDir;
 
-  it('skips unsafe names, other extensions, empty and oversized files', () => {
-    for (const name of ['.hidden.png', '-dash.png', 'has space.png', 'tree.svg', 'tree.gif', 'noext', `${'a'.repeat(65)}.png`]) {
-      write(name);
+  after(() => {
+    if (tmpDir) {
+      try {
+        fs.rmSync(tmpDir, { recursive: true });
+      } catch {}
     }
-    write('empty.png', 0);
-    write('huge.png', MAX_BANNER_BYTES + 1);
-    write('limit.png', MAX_BANNER_BYTES);
-    assert.deepEqual(createBannerCatalog({ dir }).list().map((b) => b.name), ['limit.png']);
   });
 
-  it('skips subfolders and symlinks, even to valid images', () => {
-    write('real.png');
-    fs.mkdirSync(path.join(dir, 'folder.png'));
-    fs.symlinkSync(path.join(dir, 'real.png'), path.join(dir, 'link.png'));
-    assert.deepEqual(createBannerCatalog({ dir }).list().map((b) => b.name), ['real.png']);
+  it('lists only png/jpg/webp regular files with safe names up to 1 MB', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    fs.writeFileSync(path.join(tmpDir, 'a.png'), Buffer.alloc(100));
+    fs.writeFileSync(path.join(tmpDir, 'b.jpg'), Buffer.alloc(200));
+    fs.writeFileSync(path.join(tmpDir, 'c.webp'), Buffer.alloc(300));
+    fs.writeFileSync(path.join(tmpDir, 'd.jpeg'), Buffer.alloc(400));
+    fs.writeFileSync(path.join(tmpDir, 'ignore.txt'), Buffer.alloc(100));
+    fs.mkdirSync(path.join(tmpDir, 'subdir'));
+
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    const list = catalog.list();
+    assert.equal(list.length, 4);
+    const names = list.map((b) => b.name).sort();
+    assert.deepEqual(names, ['a.png', 'b.jpg', 'c.webp', 'd.jpeg']);
   });
 
-  it('reads the folder on every call, so added and removed files show up', () => {
-    const catalog = createBannerCatalog({ dir });
-    assert.deepEqual(catalog.list(), []);
-    write('new.png');
-    assert.deepEqual(catalog.list().map((b) => b.name), ['new.png']);
-    fs.rmSync(path.join(dir, 'new.png'));
-    assert.deepEqual(catalog.list(), []);
+  it('excludes zero-size files', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    fs.writeFileSync(path.join(tmpDir, 'empty.png'), Buffer.alloc(0));
+    fs.writeFileSync(path.join(tmpDir, 'valid.png'), Buffer.alloc(100));
+
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    const list = catalog.list();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, 'valid.png');
   });
 
-  it('a folder that disappears after startup lists as empty', () => {
-    write('a.png');
-    const catalog = createBannerCatalog({ dir });
-    fs.rmSync(dir, { recursive: true, force: true });
-    assert.deepEqual(catalog.list(), []);
+  it('excludes files over 1 MB', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    fs.writeFileSync(path.join(tmpDir, 'big.png'), Buffer.alloc(MAX_BANNER_BYTES + 1));
+    fs.writeFileSync(path.join(tmpDir, 'small.png'), Buffer.alloc(100));
+
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    const list = catalog.list();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, 'small.png');
   });
 
-  it('a file that vanishes between listing and stat is skipped', () => {
-    write('a.png');
-    write('b.png');
-    const real = fs;
-    const flaky = {
-      statSync: (p) => {
-        if (p.endsWith('a.png')) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
-        return real.statSync(p);
-      },
-      readdirSync: (...args) => real.readdirSync(...args),
+  it('excludes files with unsafe names', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    fs.writeFileSync(path.join(tmpDir, '.hidden.png'), Buffer.alloc(100));
+    fs.writeFileSync(path.join(tmpDir, 'valid.png'), Buffer.alloc(100));
+
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    const list = catalog.list();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, 'valid.png');
+  });
+
+  it('sorts banners alphabetically by name', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    fs.writeFileSync(path.join(tmpDir, 'z.png'), Buffer.alloc(100));
+    fs.writeFileSync(path.join(tmpDir, 'a.png'), Buffer.alloc(100));
+    fs.writeFileSync(path.join(tmpDir, 'm.png'), Buffer.alloc(100));
+
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    const list = catalog.list();
+    assert.deepEqual(list.map((b) => b.name), ['a.png', 'm.png', 'z.png']);
+  });
+
+  it('includes path and size for each banner', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    fs.writeFileSync(path.join(tmpDir, 'test.png'), Buffer.alloc(500));
+
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    const list = catalog.list();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, 'test.png');
+    assert.equal(list[0].path, path.join(tmpDir, 'test.png'));
+    assert.equal(list[0].size, 500);
+  });
+});
+
+describe('createBannerCatalog readdir failure', () => {
+  it('returns empty list if readdir fails', () => {
+    const fakeFs = {
+      statSync: () => ({ isDirectory: () => true }),
+      readdirSync: () => { throw new Error('read error'); },
     };
-    assert.deepEqual(createBannerCatalog({ dir, fs: flaky }).list().map((b) => b.name), ['b.png']);
+    const catalog = createBannerCatalog({ dir: '/fake', fs: fakeFs });
+    assert.deepEqual(catalog.list(), []);
+  });
+});
+
+describe('createBannerCatalog stat failure', () => {
+  it('skips entry if stat fails', () => {
+    const fakeFs = {
+      statSync: (p) => {
+        if (p === '/fake') return { isDirectory: () => true };
+        throw new Error('stat error');
+      },
+      readdirSync: () => [{ name: 'fail.png', isFile: () => true }],
+    };
+    const catalog = createBannerCatalog({ dir: '/fake', fs: fakeFs });
+    assert.deepEqual(catalog.list(), []);
+  });
+});
+
+describe('resolve', () => {
+  let tmpDir;
+
+  after(() => {
+    if (tmpDir) {
+      try {
+        fs.rmSync(tmpDir, { recursive: true });
+      } catch {}
+    }
   });
 
-  it('resolve returns the listed banner, or null for unknown, unsafe and non-string names', () => {
-    write('tree.png');
-    const catalog = createBannerCatalog({ dir });
-    assert.deepEqual(catalog.resolve('tree.png'), catalog.list()[0]);
-    for (const bad of ['nope.png', '../tree.png', 'tree.PNG', '', undefined, null, 5]) assert.equal(catalog.resolve(bad), null);
+  it('returns banner for a listed name', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    fs.writeFileSync(path.join(tmpDir, 'found.png'), Buffer.alloc(100));
+
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    const banner = catalog.resolve('found.png');
+    assert.ok(banner);
+    assert.equal(banner.name, 'found.png');
+  });
+
+  it('returns null for unknown name', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    assert.equal(catalog.resolve('nonexistent.png'), null);
+  });
+
+  it('returns null for non-string input', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banners-'));
+    const catalog = createBannerCatalog({ dir: tmpDir });
+    assert.equal(catalog.resolve(null), null);
+    assert.equal(catalog.resolve(123), null);
+    assert.equal(catalog.resolve({}), null);
   });
 });

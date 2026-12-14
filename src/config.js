@@ -1,5 +1,6 @@
 // Server settings: defaults plus the JSON config file — see plan-impl.md §3
 import fs from 'node:fs';
+import net from 'node:net';
 
 export const DEFAULT_CONFIG_FILE = 'config/santa.json';
 
@@ -7,20 +8,18 @@ const LEVELS = ['debug', 'info', 'warn', 'error'];
 
 const DEFAULTS = Object.freeze({
   PORT: 3000,
-  PUBLIC_URL: null,
   LOG_LEVEL: 'info',
   MAX_SESSIONS: 20,
   MAX_PARTICIPANTS: 50,
-  MAX_EVENT_DAYS: 60,
-  DB_PATH: null,
+  ALLOWED_HOST_IPS: Object.freeze([]),
+  DB_PATH: 'data/sessions.db',
   BANNER_DIR: null,
-  SMTP: null,
   // internal timings, not configurable through the file
   HEARTBEAT_MS: 30000,
   AUTH_TIMEOUT_MS: 5000,
 });
 
-/** Defaults for tests and local development: no persistence, no banners, no mail. */
+/** Built-in settings, used where the config file is silent: a local data/sessions.db, no banners, nobody else may host. */
 export const defaultConfig = () => DEFAULTS;
 
 const invalid = (key, rule) => { throw new Error(`Invalid config: ${key} ${rule}`); };
@@ -38,9 +37,11 @@ const text = (v, key) => {
   return v;
 };
 
-const bool = (v, key) => {
-  if (typeof v !== 'boolean') invalid(key, 'must be true or false');
-  return v;
+const ipList = (v, key) => {
+  if (!Array.isArray(v) || !v.every((ip) => typeof ip === 'string' && net.isIP(ip) !== 0)) {
+    invalid(key, 'must be a list of IP addresses, like ["203.0.113.7"]');
+  }
+  return Object.freeze([...new Set(v.map((ip) => ip.toLowerCase()))]);
 };
 
 const oneOf = (values) => (v, key) => {
@@ -48,49 +49,28 @@ const oneOf = (values) => (v, key) => {
   return v;
 };
 
-// Links in emails are built from this, never from a request's Host header.
-const origin = (v, key) => {
-  let url = null;
-  try { url = new URL(text(v, key)); } catch { /* reported below */ }
-  const bare = url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password
-    && url.pathname === '/' && !url.search && !url.hash;
-  if (!bare) invalid(key, 'must be an http(s) origin like https://santa.example.com, without a path');
-  return url.origin;
-};
-
-// section -> setting -> [config key, parse, required]
+// section -> setting -> [config key, parse]; every setting is optional and falls back to DEFAULTS
 const SCHEMA = {
   server: {
-    port: ['PORT', integer(0, 65535), false],
-    publicUrl: ['PUBLIC_URL', origin, true],
-    logLevel: ['LOG_LEVEL', oneOf(LEVELS), false],
+    port: ['PORT', integer(0, 65535)],
+    logLevel: ['LOG_LEVEL', oneOf(LEVELS)],
   },
   limits: {
-    maxSessions: ['MAX_SESSIONS', integer(1, Infinity), false],
-    maxParticipants: ['MAX_PARTICIPANTS', integer(3, 1000), false],
-    maxEventDays: ['MAX_EVENT_DAYS', integer(1, 366), false],
+    maxSessions: ['MAX_SESSIONS', integer(1, Infinity)],
+    maxParticipants: ['MAX_PARTICIPANTS', integer(3, 1000)],
+  },
+  hosting: {
+    allowedIps: ['ALLOWED_HOST_IPS', ipList],
   },
   storage: {
-    dbPath: ['DB_PATH', text, false],
-    bannerDir: ['BANNER_DIR', text, false],
+    dbPath: ['DB_PATH', text],
+    bannerDir: ['BANNER_DIR', text],
   },
 };
 
-const SMTP_SCHEMA = {
-  host: [text, true],
-  port: [integer(1, 65535), false, 587],
-  secure: [bool, false, false],
-  user: [text, false, null],
-  pass: [text, false, null],
-  from: [text, true],
-};
-
-function section(raw, name, required) {
+function section(raw, name) {
   const value = raw[name];
-  if (value === undefined) {
-    if (required) invalid(name, 'is required');
-    return {};
-  }
+  if (value === undefined) return {};
   if (!isPlainObject(value)) invalid(name, 'must be an object');
   return value;
 }
@@ -101,44 +81,21 @@ function rejectUnknown(obj, known, prefix) {
   }
 }
 
-function parseSmtp(raw) {
-  rejectUnknown(raw, SMTP_SCHEMA, 'smtp');
-  const smtp = {};
-  for (const [name, [parse, required, dflt]] of Object.entries(SMTP_SCHEMA)) {
-    const key = `smtp.${name}`;
-    if (raw[name] === undefined) {
-      if (required) invalid(key, 'is required');
-      smtp[name] = dflt;
-    } else {
-      smtp[name] = parse(raw[name], key);
-    }
-  }
-  if ((smtp.user === null) !== (smtp.pass === null)) invalid('smtp.user', 'and smtp.pass must be set together');
-  return Object.freeze(smtp);
-}
-
 /**
  * Validates a parsed config file against the schema and maps it onto the flat
- * config keys the app uses. Unknown keys, wrong types and missing required
- * settings throw, naming the offending key.
+ * config keys the app uses. Unknown keys and wrong types throw, naming the offending key.
  */
 export function parseConfig(raw) {
   if (!isPlainObject(raw)) throw new Error('Invalid config: the file must contain a JSON object');
-  rejectUnknown(raw, { ...SCHEMA, smtp: null }, '');
+  rejectUnknown(raw, SCHEMA, '');
   const cfg = { ...DEFAULTS };
   for (const [name, settings] of Object.entries(SCHEMA)) {
-    const values = section(raw, name, Object.values(settings).some(([, , required]) => required));
+    const values = section(raw, name);
     rejectUnknown(values, settings, name);
-    for (const [setting, [key, parse, required]] of Object.entries(settings)) {
-      const path = `${name}.${setting}`;
-      if (values[setting] === undefined) {
-        if (required) invalid(path, 'is required');
-      } else {
-        cfg[key] = parse(values[setting], path);
-      }
+    for (const [setting, [key, parse]] of Object.entries(settings)) {
+      if (values[setting] !== undefined) cfg[key] = parse(values[setting], `${name}.${setting}`);
     }
   }
-  cfg.SMTP = parseSmtp(section(raw, 'smtp', true));
   return Object.freeze(cfg);
 }
 

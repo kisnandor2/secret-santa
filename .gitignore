@@ -5,5 +5,6 @@ playwright-report/
 !.env.example
 collab/
 config/santa.json
+data/
 banners/*
 !banners/.gitkeep

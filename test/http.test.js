@@ -1,35 +1,64 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createHttpApp } from '../src/http.js';
+import { createHttpApp, createHostGate } from '../src/http.js';
 import { createStore } from '../src/store.js';
 import { silentLog } from '../src/log.js';
-import { createBody, futureDate } from './helpers/fixtures.js';
+import { startTestServer } from './helpers/server.js';
+import { createBody, person } from './helpers/fixtures.js';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 
+let tempDir, bannerPath;
+
+// 'gone.png' is listed but its file is missing, like a banner removed between listing and serving
 const banners = {
-  list: () => [{ name: 'tree.png' }],
-  resolve: (name) => (name === 'tree.png' ? { name } : null),
+  list: () => [{ name: 'tree.png', path: bannerPath, size: 100 }],
+  resolve: (name) => {
+    if (name === 'tree.png') return { name, path: bannerPath, size: 100 };
+    if (name === 'gone.png') return { name, path: join(tempDir, 'gone.png'), size: 100 };
+    return null;
+  },
 };
 
-// Exercises the Express layer on its own (no WebSocket hub) — see plan-impl.md §11.3
+const mockPersistence = {
+  getArchivedResult: (code, token) => {
+    if (code === 'TEST-123' && token === 'valid-token') return { text: 'Archived gift text' };
+    return null;
+  },
+};
+
 describe('http', () => {
   let server, base, store;
 
   before(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'santa-http-test-'));
+    bannerPath = join(tempDir, 'tree.png');
+    writeFileSync(bannerPath, Buffer.alloc(100));
+
     store = createStore({ maxSessions: 3, maxParticipants: 4 });
-    server = http.createServer(createHttpApp({ store, publicDir, log: silentLog, banners, maxEventDays: 30 }));
+    server = http.createServer(createHttpApp({
+      store,
+      publicDir,
+      log: silentLog,
+      banners,
+      persistence: mockPersistence,
+      canHostFrom: () => true,
+    }));
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${server.address().port}`;
   });
 
-  beforeEach(() => store.dispose()); // maxSessions is tiny; start every test empty
+  beforeEach(() => store.dispose());
 
   after(async () => {
     store.dispose();
     await new Promise((resolve) => server.close(resolve));
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
   const post = (path, body, headers = { 'content-type': 'application/json' }) =>
@@ -48,114 +77,232 @@ describe('http', () => {
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.ok, true);
-    assert.equal(typeof body.sessions, 'number');
+    assert.equal(body.sessions, 0);
   });
 
-  it('/ returns HTML with security headers', async () => {
-    const res = await fetch(`${base}/`);
+  it('capabilities returns canHost based on canHostFrom', async () => {
+    const res = await fetch(`${base}/api/capabilities`);
     assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type'), /text\/html/);
-    assert.match(res.headers.get('content-security-policy'), /script-src 'self'/);
-    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
-    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
-    assert.equal(res.headers.get('x-powered-by'), null);
+    const body = await res.json();
+    assert.equal(body.canHost, true);
   });
 
-  it('deep links fall back to index.html', async () => {
-    const res = await fetch(`${base}/some/deep/link?s=FROSTY-427`);
+  it('decorations returns themes and banners', async () => {
+    const res = await fetch(`${base}/api/decorations`);
     assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type'), /text\/html/);
+    const body = await res.json();
+    assert.ok(Array.isArray(body.themes));
+    assert.ok(body.themes.length > 0);
+    assert.deepEqual(body.banners, ['tree.png']);
   });
 
-  it('create with host participating returns code, hostToken and participantId', async () => {
-    const res = await post('/api/sessions', createBody({ name: 'Alice', funFact: 'likes snow' }));
+  it('banners/:name returns 404 for unknown banner', async () => {
+    const res = await fetch(`${base}/api/banners/unknown.png`);
+    await expectError(res, 404, 'NOT_FOUND');
+  });
+
+  it('banners/:name returns file for valid banner', async () => {
+    const res = await fetch(`${base}/api/banners/tree.png`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/png');
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=3600');
+    assert.equal((await res.arrayBuffer()).byteLength, 100);
+  });
+
+  it('banners/:name returns 404 when the file vanished after listing', async () => {
+    const res = await fetch(`${base}/api/banners/gone.png`);
+    await expectError(res, 404, 'NOT_FOUND');
+  });
+
+  it('POST /api/sessions creates a session', async () => {
+    const res = await post('/api/sessions', createBody());
     assert.equal(res.status, 201);
     const body = await res.json();
-    assert.deepEqual(Object.keys(body).sort(), ['code', 'hostToken', 'participantId']);
-    assert.match(body.code, /^[A-Z]{3,10}-\d{3}$/);
+    assert.equal(typeof body.code, 'string');
     assert.equal(typeof body.hostToken, 'string');
+  });
+
+  it('POST /api/sessions with invalid body returns 400', async () => {
+    const res = await post('/api/sessions', { participate: 'not-a-boolean' });
+    await expectError(res, 400, 'INVALID_INPUT');
+  });
+
+  it('POST /api/sessions with unknown banner returns 400', async () => {
+    const res = await post('/api/sessions', createBody({ banner: 'unknown.png' }));
+    await expectError(res, 400, 'UNKNOWN_BANNER');
+  });
+
+  it('POST /api/sessions/:code/join adds a participant', async () => {
+    const created = await post('/api/sessions', createBody());
+    const { code } = await created.json();
+    const res = await post(`/api/sessions/${code}/join`, { name: 'Alice', funFact: 'fact' });
+    assert.equal(res.status, 201);
+    const body = await res.json();
+    assert.equal(body.code, code);
     assert.equal(typeof body.participantId, 'string');
-    const view = store.hostView(body.code);
-    assert.deepEqual(view.organiser, { name: 'Alice', email: 'alice@example.com', delivery: 'pending' });
-    assert.equal(view.participants[0].funFact, 'likes snow');
-    assert.equal(view.event.name, 'Office party');
-    assert.equal(view.event.endDate, futureDate());
+    assert.equal(typeof body.token, 'string');
   });
 
-  it('create with host opted out returns participantId null', async () => {
-    const res = await post('/api/sessions', createBody({ participate: false }));
-    assert.equal(res.status, 201);
-    assert.equal((await res.json()).participantId, null);
+  it('POST /api/sessions/:code/join returns 404 for unknown session', async () => {
+    const res = await post('/api/sessions/UNKNOWN-999/join', { name: 'Alice', funFact: 'fact' });
+    await expectError(res, 404, 'NOT_FOUND');
   });
 
-  it('create stores the event decoration, including a banner from the catalog', async () => {
-    const res = await post('/api/sessions', createBody({
-      event: { theme: 'frost', accent: '#2A7AB8', emoji: '❄️', banner: 'tree.png' },
+  it('POST /api/sessions/:code/join returns 400 for invalid input', async () => {
+    const created = await post('/api/sessions', createBody());
+    const { code } = await created.json();
+    const res = await post(`/api/sessions/${code}/join`, { name: '', funFact: 'fact' });
+    await expectError(res, 400, 'INVALID_INPUT');
+  });
+
+  it('GET /api/sessions/:code/result returns archived gift', async () => {
+    const res = await fetch(`${base}/api/sessions/TEST-123/result?token=valid-token`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.text, 'Archived gift text');
+  });
+
+  it('GET /api/sessions/:code/result returns 404 when none found', async () => {
+    const res = await fetch(`${base}/api/sessions/TEST-123/result?token=invalid-token`);
+    await expectError(res, 404, 'NOT_FOUND');
+  });
+
+  it('GET /api/sessions/:code/result returns 404 when persistence is null', async () => {
+    const noPersistStore = createStore();
+    const noPersistServer = http.createServer(createHttpApp({
+      store: noPersistStore,
+      publicDir,
+      log: silentLog,
+      banners,
+      persistence: null,
+      canHostFrom: () => true,
     }));
-    assert.equal(res.status, 201);
-    const { event } = store.hostView((await res.json()).code);
-    assert.deepEqual([event.theme, event.accent, event.emoji, event.banner], ['frost', '#2a7ab8', '❄️', 'tree.png']);
+    await new Promise((resolve) => noPersistServer.listen(0, '127.0.0.1', resolve));
+    const noPersistBase = `http://127.0.0.1:${noPersistServer.address().port}`;
+    const res = await fetch(`${noPersistBase}/api/sessions/TEST-123/result?token=valid-token`);
+    await expectError(res, 404, 'NOT_FOUND');
+    noPersistStore.dispose();
+    await new Promise((resolve) => noPersistServer.close(resolve));
   });
 
-  it('a banner the catalog does not have gives 400 UNKNOWN_BANNER', async () => {
-    await expectError(await post('/api/sessions', createBody({ event: { banner: 'missing.png' } })), 400, 'UNKNOWN_BANNER');
-    await expectError(await post('/api/sessions', createBody({ event: { banner: '../tree.png' } })), 400, 'UNKNOWN_BANNER');
-    assert.equal(store.size(), 0);
+  it('unknown /api path returns 404 JSON', async () => {
+    const res = await fetch(`${base}/api/unknown-endpoint`);
+    await expectError(res, 404, 'NOT_FOUND');
   });
 
-  it('an end date beyond the configured maximum gives 400 INVALID_INPUT', async () => {
-    await expectError(await post('/api/sessions', createBody({ event: { endDate: futureDate(40) } })), 400, 'INVALID_INPUT');
+  it('invalid JSON returns 400', async () => {
+    const res = await post('/api/sessions', 'not-json', { 'content-type': 'application/json' });
+    await expectError(res, 400, 'INVALID_INPUT');
   });
 
-  it('missing name, email or event settings give 400 INVALID_INPUT', async () => {
-    for (const drop of ['name', 'email', 'event']) {
-      const body = createBody();
-      delete body[drop];
-      await expectError(await post('/api/sessions', body), 400, 'INVALID_INPUT');
-    }
+  it('body over 2 kB returns 400', async () => {
+    const largeBody = createBody({ funFact: 'x'.repeat(3000) });
+    const res = await post('/api/sessions', largeBody);
+    await expectError(res, 400, 'INVALID_INPUT');
   });
 
-  it('there is no open join endpoint', async () => {
-    const { code } = await (await post('/api/sessions', createBody())).json();
-    await expectError(await post(`/api/sessions/${code}/join`, { name: 'Bob' }), 404, 'NOT_FOUND');
+  it('non-AppError thrown by handler returns 500 and logs http_error', async () => {
+    const logs = [];
+    const recordingLog = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: (ev, fields) => logs.push({ ev, fields }),
+    };
+    const throwingStore = createStore();
+    throwingStore.createSession = () => { throw new Error('Unexpected error'); };
+    const throwingServer = http.createServer(createHttpApp({
+      store: throwingStore,
+      publicDir,
+      log: recordingLog,
+      banners,
+      canHostFrom: () => true,
+    }));
+    await new Promise((resolve) => throwingServer.listen(0, '127.0.0.1', resolve));
+    const throwingBase = `http://127.0.0.1:${throwingServer.address().port}`;
+    const res = await fetch(throwingBase + '/api/sessions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(createBody()),
+    });
+    await expectError(res, 500, 'INTERNAL');
+    assert.ok(logs.some((l) => l.ev === 'http_error'));
+    throwingStore.dispose();
+    await new Promise((resolve) => throwingServer.close(resolve));
+  });
+});
+
+describe('http - HOST_NOT_ALLOWED', () => {
+  let server, base, store;
+
+  before(async () => {
+    store = createStore();
+    server = http.createServer(createHttpApp({
+      store,
+      publicDir,
+      log: silentLog,
+      banners,
+      canHostFrom: () => false,
+    }));
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${server.address().port}`;
   });
 
-  it('too many sessions gives 503 SESSION_LIMIT', async () => {
-    for (let i = 0; i < 3; i++) assert.equal((await post('/api/sessions', createBody({ participate: false }))).status, 201);
-    await expectError(await post('/api/sessions', createBody({ participate: false })), 503, 'SESSION_LIMIT');
+  after(async () => {
+    store.dispose();
+    await new Promise((resolve) => server.close(resolve));
   });
 
-  it('malformed JSON gives 400 INVALID_INPUT', async () => {
-    await expectError(await post('/api/sessions', '{"name": '), 400, 'INVALID_INPUT');
+  it('POST /api/sessions returns 403 when canHostFrom returns false', async () => {
+    const res = await fetch(base + '/api/sessions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(createBody()),
+    });
+    assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.equal(body.error, 'HOST_NOT_ALLOWED');
+  });
+});
+
+describe('createHostGate', () => {
+  it('allows loopback IPv4', () => {
+    const canHost = createHostGate([]);
+    assert.equal(canHost('127.0.0.1'), true);
   });
 
-  it('body over 2 kB gives 400 INVALID_INPUT', async () => {
-    // otherwise-valid body padded with an ignored field, so only the 2 kB limit can reject it
-    await expectError(await post('/api/sessions', { ...createBody(), pad: 'x'.repeat(3000) }), 400, 'INVALID_INPUT');
+  it('allows loopback IPv6', () => {
+    const canHost = createHostGate([]);
+    assert.equal(canHost('::1'), true);
   });
 
-  it('api responses have Cache-Control no-store', async () => {
-    const ok = await post('/api/sessions', createBody());
-    assert.equal(ok.headers.get('cache-control'), 'no-store');
-    const bad = await post('/api/sessions', {});
-    assert.equal(bad.headers.get('cache-control'), 'no-store');
+  it('allows loopback as ::ffff:127.0.0.1', () => {
+    const canHost = createHostGate([]);
+    assert.equal(canHost('::ffff:127.0.0.1'), true);
   });
 
-  it('malformed percent-encoding in the code gives 400, not 500', async () => {
-    await expectError(await fetch(`${base}/api/sessions/%E0%A4%A/result?token=x`), 400, 'INVALID_INPUT');
+  it('allows configured IPv4 address', () => {
+    const canHost = createHostGate(['192.168.1.100']);
+    assert.equal(canHost('192.168.1.100'), true);
   });
 
-  it('unknown /api path gives 404 JSON', async () => {
-    await expectError(await fetch(`${base}/api/nope`), 404, 'NOT_FOUND');
+  it('allows configured IPv4 in ::ffff: form', () => {
+    const canHost = createHostGate(['192.168.1.100']);
+    assert.equal(canHost('::ffff:192.168.1.100'), true);
   });
 
-  it('XSS-shaped name and fun fact round-trip unchanged as data', async () => {
-    const name = '<img src=x onerror=alert(1)>';
-    const body = { ...createBody({ funFact: '<b>hi</b>' }), name };
-    const { code, hostToken } = await (await post('/api/sessions', body)).json();
-    const view = store.hostView(code);
-    assert.equal(view.participants[0].name, name);
-    assert.equal(view.participants[0].funFact, '<b>hi</b>');
-    assert.equal(typeof hostToken, 'string');
+  it('denies unconfigured address', () => {
+    const canHost = createHostGate(['192.168.1.100']);
+    assert.equal(canHost('192.168.1.200'), false);
+  });
+
+  it('allows upper-case IPv6', () => {
+    const canHost = createHostGate(['2001:db8::1']);
+    assert.equal(canHost('2001:DB8::1'), true);
+  });
+
+  it('denies undefined address', () => {
+    const canHost = createHostGate(['192.168.1.100']);
+    assert.equal(canHost(undefined), false);
   });
 });

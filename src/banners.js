@@ -1,13 +1,9 @@
-// Banner catalog: pre-uploaded images in a server folder, listed on demand
+// Banner catalog: pre-uploaded images in a server folder, listed on demand — see plan-impl.md §5.4
 import nodeFs from 'node:fs';
 import path from 'node:path';
 import { BANNER_NAME } from './validate.js';
 
 export const MAX_BANNER_BYTES = 1024 * 1024;
-
-const TYPES = Object.freeze({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' });
-
-const typeOf = (name) => TYPES[name.slice(name.lastIndexOf('.') + 1).toLowerCase()];
 
 /**
  * Lists the banner images in `dir`. The folder is read on every call, so files
@@ -36,7 +32,7 @@ export function createBannerCatalog({ dir, fs = nodeFs }) {
       const file = path.join(dir, entry.name);
       let size;
       try { size = fs.statSync(file).size; } catch { continue; }
-      if (size > 0 && size <= MAX_BANNER_BYTES) banners.push({ name: entry.name, path: file, type: typeOf(entry.name), size });
+      if (size > 0 && size <= MAX_BANNER_BYTES) banners.push({ name: entry.name, path: file, size });
     }
     return banners.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   }

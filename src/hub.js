@@ -1,7 +1,7 @@
 // WebSocket server: auth, registry, fan-out, heartbeat — see plan-impl.md §7
 import { WebSocketServer, WebSocket } from 'ws';
 import { AppError, fail } from './errors.js';
-import { normalizeCode } from './validate.js';
+import { normalizeCode, parseGiftText } from './validate.js';
 
 // AUTH_TIMEOUT is deliberately outside 4000–4999 so the client retries instead of discarding its token.
 const CLOSE = Object.freeze({ AUTH_TIMEOUT: 1008, AUTH: 4001, NOT_FOUND: 4004, SESSION_CLOSED: 4010, REMOVED: 4011 });
@@ -33,8 +33,28 @@ export function createHub({ store, heartbeatMs, authTimeoutMs, log }) {
     return {
       type: 'participants_update',
       state: view.state,
+      expected: view.expected,
       participants: view.participants.map((p) => ({ ...p, connected: connected(code, p.id) })),
     };
+  }
+
+  function boardFrame(code) {
+    const view = store.hostView(code);
+    return { type: 'board', state: view.state, expected: view.expected, boxes: store.board(code) };
+  }
+
+  function allSockets(room) {
+    const all = new Set(room.hosts);
+    for (const set of room.members.values()) for (const ws of set) all.add(ws);
+    return all;
+  }
+
+  function broadcastBoard(code) {
+    const room = rooms.get(code);
+    if (!room) return;
+    let frame;
+    try { frame = boardFrame(code); } catch { return; } // session already gone
+    for (const ws of allSockets(room)) send(ws, frame);
   }
 
   function broadcastToHosts(code) {
@@ -69,23 +89,30 @@ export function createHub({ store, heartbeatMs, authTimeoutMs, log }) {
     if (room.hosts.size === 0 && room.members.size === 0) rooms.delete(code);
   }
 
-  function sendResult(ws, code, pid) {
-    const result = store.resultFor(code, pid);
-    if (result) send(ws, { type: 'draw_result', assignedName: result.assignedName, assignedFunFact: result.assignedFunFact });
+  function sendMatch(ws, code, pid) {
+    const match = store.matchFor(code, pid);
+    if (match) send(ws, { type: 'match', assignedName: match.assignedName, assignedFunFact: match.assignedFunFact });
+  }
+
+  function sendOwnGift(ws, code, pid) {
+    const gift = store.ownGift(code, pid);
+    if (gift) send(ws, { type: 'own_gift', claimed: gift.claimed, text: gift.text });
   }
 
   function welcome(ws) {
     const { code, role, participantId } = ws.ctx;
     const view = store.hostView(code);
-    send(ws, { type: 'welcome', role, code, state: view.state, participantId, name: participantId ? store.participantName(code, participantId) : null });
-    if (role === 'host') {
-      send(ws, participantsUpdate(code));
-      if (view.state !== 'waiting') {
-        send(ws, { type: 'draw_complete' });
-        if (participantId) sendResult(ws, code, participantId);
-      }
-    } else if (view.state !== 'waiting') {
-      sendResult(ws, code, participantId);
+    send(ws, {
+      type: 'welcome', role, code, state: view.state, participantId,
+      name: participantId ? store.participantName(code, participantId) : null,
+      event: store.eventOf(code),
+    });
+    if (role === 'host') send(ws, participantsUpdate(code));
+    send(ws, boardFrame(code));
+    // a participating host has a participantId too, and needs their match and own gift like everyone else
+    if (participantId) {
+      sendMatch(ws, code, participantId);
+      sendOwnGift(ws, code, participantId);
     }
   }
 
@@ -111,6 +138,13 @@ export function createHub({ store, heartbeatMs, authTimeoutMs, log }) {
     const { code, token } = ws.ctx;
     switch (msg.type) {
       case 'start_draw': return store.draw(code, token);
+      case 'write_gift': return store.writeGift(code, token, parseGiftText(msg.text));
+      case 'open_presents': return store.openPresents(code, token);
+      case 'unwrap_gift':
+        if (typeof msg.id !== 'string') fail('INVALID_INPUT', 'Gift id must be text.');
+        return store.unwrapGift(code, token, msg.id);
+      case 'deliver': return store.deliver(code, token);
+      case 'claim_gift': return store.claimGift(code, token);
       case 'close_session': return store.close(code, token);
       case 'remove_participant':
         if (typeof msg.id !== 'string') fail('INVALID_INPUT', 'Participant id must be text.');
@@ -178,21 +212,41 @@ export function createHub({ store, heartbeatMs, authTimeoutMs, log }) {
       case 'drawn': {
         if (!room) return;
         for (const [pid, sockets] of room.members) {
-          for (const ws of sockets) sendResult(ws, event.code, pid);
+          for (const ws of sockets) sendMatch(ws, event.code, pid);
         }
-        const update = participantsUpdate(event.code);
-        for (const ws of room.hosts) {
-          send(ws, { type: 'draw_complete' });
-          send(ws, update);
-        }
+        broadcastBoard(event.code);
+        broadcastToHosts(event.code);
         log.info('draw_broadcast', { code: event.code, members: room.members.size, hosts: room.hosts.size });
+        return;
+      }
+
+      case 'gift_written':
+      case 'opened':
+      case 'gift_unwrapped':
+        broadcastBoard(event.code);
+        broadcastToHosts(event.code);
+        return;
+
+      case 'delivered': {
+        if (!room) return;
+        broadcastBoard(event.code);
+        broadcastToHosts(event.code);
+        for (const [pid, sockets] of room.members) {
+          for (const ws of sockets) sendOwnGift(ws, event.code, pid);
+        }
+        return;
+      }
+
+      case 'gift_claimed': {
+        if (!room) return;
+        for (const ws of room.members.get(event.participantId) ?? []) sendOwnGift(ws, event.code, event.participantId);
+        broadcastToHosts(event.code);
         return;
       }
 
       case 'closed': {
         if (!room) return;
-        const all = new Set(room.hosts);
-        for (const set of room.members.values()) for (const ws of set) all.add(ws);
+        const all = allSockets(room);
         rooms.delete(event.code);
         for (const ws of all) {
           send(ws, { type: 'session_closed', reason: event.reason });

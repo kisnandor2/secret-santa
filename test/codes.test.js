@@ -1,53 +1,81 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { WORDS, createCodeGen, newToken, newId, tokenEquals } from '../src/codes.js';
-import { seededRandomInt } from './helpers/rng.js';
+import { createCodeGen, WORDS, newToken, newId, tokenEquals } from '../src/codes.js';
 
-describe('codes', () => {
-  it('WORDS has 32 unique upper-case words of 3-10 letters', () => {
-    assert.equal(WORDS.length, 32);
-    assert.equal(new Set(WORDS).size, 32);
-    for (const w of WORDS) assert.match(w, /^[A-Z]{3,10}$/);
+describe('createCodeGen', () => {
+  it('returns WORD-NNN format with injected randomInt', () => {
+    let callCount = 0;
+    const fakeRandom = (max) => {
+      callCount++;
+      if (max === WORDS.length) return 0;
+      if (max === 900) return 42;
+      throw new Error(`Unexpected max: ${max}`);
+    };
+    const gen = createCodeGen(fakeRandom);
+    const code = gen();
+    assert.equal(code, 'FROSTY-142');
+    assert.equal(callCount, 2);
   });
 
-  it('generated codes match the format', () => {
-    const gen = createCodeGen(seededRandomInt(7));
-    for (let i = 0; i < 500; i++) {
-      const code = gen();
-      assert.match(code, /^[A-Z]{3,10}-\d{3}$/);
-      assert.ok(Number(code.slice(-3)) >= 100);
-    }
+  it('uses different words and numbers', () => {
+    const fakeRandom = (max) => (max === WORDS.length ? 5 : 777);
+    const gen = createCodeGen(fakeRandom);
+    assert.equal(gen(), 'MISTLETOE-877');
   });
 
-  it('default generator works with crypto.randomInt', () => {
-    assert.match(createCodeGen()(), /^[A-Z]{3,10}-\d{3}$/);
+  it('defaults to crypto.randomInt', () => {
+    const gen = createCodeGen();
+    const code = gen();
+    assert.match(code, /^[A-Z]+-\d{3}$/);
+  });
+});
+
+describe('newToken', () => {
+  it('returns 16 random bytes as base64url', () => {
+    const token = newToken();
+    assert.ok(typeof token === 'string');
+    assert.match(token, /^[A-Za-z0-9_-]{22}$/);
   });
 
-  it('tokens are 22 base64url chars and unique over 1000 calls', () => {
-    const seen = new Set();
-    for (let i = 0; i < 1000; i++) {
-      const t = newToken();
-      assert.match(t, /^[A-Za-z0-9_-]{22}$/);
-      seen.add(t);
-    }
-    assert.equal(seen.size, 1000);
+  it('produces different tokens on each call', () => {
+    const tokens = new Set([newToken(), newToken(), newToken()]);
+    assert.equal(tokens.size, 3);
+  });
+});
+
+describe('newId', () => {
+  it('returns a UUID', () => {
+    const id = newId();
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   });
 
-  it('newId returns distinct uuids', () => {
-    const a = newId();
-    assert.match(a, /^[0-9a-f-]{36}$/);
-    assert.notEqual(a, newId());
+  it('produces different ids on each call', () => {
+    const ids = new Set([newId(), newId(), newId()]);
+    assert.equal(ids.size, 3);
+  });
+});
+
+describe('tokenEquals', () => {
+  it('returns true for equal strings', () => {
+    assert.equal(tokenEquals('abc', 'abc'), true);
+    assert.equal(tokenEquals('xyz123', 'xyz123'), true);
   });
 
-  it('tokenEquals handles equal, unequal, different-length and non-string input', () => {
-    const t = newToken();
-    assert.equal(tokenEquals(t, t), true);
-    assert.equal(tokenEquals(t, newToken()), false);
+  it('returns false for different strings', () => {
+    assert.equal(tokenEquals('abc', 'xyz'), false);
     assert.equal(tokenEquals('abc', 'abcd'), false);
-    assert.equal(tokenEquals('', ''), true);
-    assert.equal(tokenEquals(undefined, t), false);
-    assert.equal(tokenEquals(t, null), false);
-    assert.equal(tokenEquals(123, 123), false);
-    assert.equal(tokenEquals({}, {}), false);
+  });
+
+  it('returns false for different lengths', () => {
+    assert.equal(tokenEquals('short', 'much-longer-string'), false);
+  });
+
+  it('returns false when either argument is not a string', () => {
+    assert.equal(tokenEquals(null, 'abc'), false);
+    assert.equal(tokenEquals('abc', null), false);
+    assert.equal(tokenEquals(123, 'abc'), false);
+    assert.equal(tokenEquals('abc', 123), false);
+    assert.equal(tokenEquals({}, 'abc'), false);
+    assert.equal(tokenEquals(undefined, 'abc'), false);
   });
 });

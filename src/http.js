@@ -2,7 +2,8 @@
 import path from 'node:path';
 import express from 'express';
 import { AppError, fail } from './errors.js';
-import { normalizeCode, parseCreateBody } from './validate.js';
+import { THEMES } from './themes.js';
+import { normalizeCode, parseCreateBody, parseJoinBody } from './validate.js';
 
 const CSP = [
   "default-src 'self'",
@@ -16,8 +17,19 @@ const CSP = [
   "form-action 'self'",
 ].join('; ');
 
+const LOOPBACK = Object.freeze(['127.0.0.1', '::1']);
+
+// sockets on dual-stack listeners report IPv4 clients as ::ffff:a.b.c.d
+const normalizeAddress = (address) => (address ?? '').replace(/^::ffff:/i, '').toLowerCase();
+
+/** Hosting is open to localhost and the configured addresses only. Checked on every request, never trusts headers. */
+export function createHostGate(allowedIps) {
+  const allowed = new Set([...LOOPBACK, ...allowedIps]);
+  return (address) => allowed.has(normalizeAddress(address));
+}
+
 export function createHttpApp({
-  store, publicDir, log, banners, maxEventDays, persistence = null, now = Date.now,
+  store, publicDir, log, banners, persistence = null, canHostFrom = () => false,
 }) {
   const app = express();
   app.disable('x-powered-by');
@@ -37,20 +49,40 @@ export function createHttpApp({
   api.use(express.json({ limit: '2kb', strict: true }));
   api.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 
+  api.get('/capabilities', (req, res) => res.json({ canHost: canHostFrom(req.socket.remoteAddress) }));
+
+  api.get('/decorations', (req, res) => res.json({
+    themes: THEMES,
+    banners: banners.list().map((b) => b.name),
+  }));
+
+  api.get('/banners/:name', (req, res) => {
+    const banner = banners.resolve(req.params.name);
+    if (!banner) fail('NOT_FOUND', 'No such banner.');
+    res.sendFile(path.resolve(banner.path), { headers: { 'Cache-Control': 'public, max-age=3600' } });
+  });
+
   api.post('/sessions', (req, res) => {
-    const parsed = parseCreateBody(req.body, { now: now(), maxEventDays });
+    if (!canHostFrom(req.socket.remoteAddress)) fail('HOST_NOT_ALLOWED');
+    const parsed = parseCreateBody(req.body);
     if (parsed.event.banner !== null && !banners.resolve(parsed.event.banner)) fail('UNKNOWN_BANNER');
     const out = store.createSession(parsed);
     log.info('session_created', { code: out.code, hostParticipates: out.participantId !== null });
     res.status(201).json(out);
   });
 
-  // One token -> one result, never a participant list: see persist.js's getArchivedResult.
-  // Only ever reachable for a session that has closed; a live session's result stays over WS.
+  api.post('/sessions/:code/join', (req, res) => {
+    const code = normalizeCode(req.params.code);
+    const out = store.join(code, parseJoinBody(req.body));
+    log.info('participant_joined', { code });
+    res.status(201).json({ code, ...out });
+  });
+
+  // one token -> one gift, never a participant list; a live session's gift only travels over the websocket
   api.get('/sessions/:code/result', (req, res) => {
     const code = normalizeCode(req.params.code);
     const result = persistence?.getArchivedResult(code, req.query.token) ?? null;
-    if (!result) fail('NOT_FOUND', 'No result found for that session and token.');
+    if (!result) fail('NOT_FOUND', 'No gift found for that session and token.');
     res.json(result);
   });
 
@@ -67,6 +99,9 @@ export function createHttpApp({
   app.use((err, req, res, next) => {
     if (err instanceof AppError) {
       return res.status(err.status).json({ error: err.code, message: err.message });
+    }
+    if (err.status === 404) { // sendFile on a banner removed between listing and serving
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Not found.' });
     }
     if (err.status >= 400 && err.status < 500) { // body-parser (bad JSON, too large), bad URL encoding, etc.
       return res.status(400).json({ error: 'INVALID_INPUT', message: 'Request body must be valid JSON under 2 kB.' });

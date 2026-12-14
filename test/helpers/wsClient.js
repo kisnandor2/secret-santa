@@ -1,6 +1,6 @@
 // Promise-based WS test client and HTTP shortcuts — see plan-impl.md §11.1
 import { WebSocket } from 'ws';
-import { createBody, person } from './fixtures.js';
+import { createBody } from './fixtures.js';
 
 const open = new Set();
 
@@ -80,10 +80,10 @@ export function closeAllClients() {
   open.clear();
 }
 
-async function post(url, body) {
+export async function post(url, body, { headers = {} } = {}) {
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body ?? {}),
   });
   return { status: res.status, body: await res.json() };
@@ -91,13 +91,12 @@ async function post(url, body) {
 
 export const createSession = (base, body = createBody()) => post(`${base}/api/sessions`, body);
 
-// The host never learns a guest's token (it only travels by email), so tests read it from the store.
-export function inviteGuest(store, code, hostToken, name, funFact = '') {
-  const { participantId } = store.invite(code, hostToken, person(name, funFact));
-  const { token } = store.exportSession(code).participants.find((p) => p.id === participantId);
-  return { name, pid: participantId, token };
-}
+export const joinSession = (base, code, { name, funFact = '' }) => post(`${base}/api/sessions/${code}/join`, { name, funFact });
 
+/**
+ * A host session plus joined guests, each with an open socket that has received its welcome.
+ * Guests join over HTTP, the same way a real participant does.
+ */
 export async function setupRoom(srv, { hostParticipates = true, guests = 4 } = {}) {
   const created = await createSession(srv.base, createBody({ participate: hostParticipates }));
   const { code, hostToken, participantId } = created.body;
@@ -107,10 +106,13 @@ export async function setupRoom(srv, { hostParticipates = true, guests = 4 } = {
 
   const people = [];
   for (let i = 1; i <= guests; i++) {
-    const p = inviteGuest(srv.app.store, code, hostToken, `P${i}`, `fact ${i}`);
+    const joined = await joinSession(srv.base, code, { name: `P${i}`, funFact: `fact ${i}` });
+    const p = { name: `P${i}`, pid: joined.body.participantId, token: joined.body.token };
     p.ws = await openSocket(srv.wsUrl, { auth: { code, token: p.token } });
     await p.ws.next('welcome');
     people.push(p);
   }
+  // settled: the host has heard every guest connect, so no presence update is still in flight
+  await host.ws.waitFor('participants_update', (u) => people.every((p) => u.participants.find((x) => x.id === p.pid)?.connected));
   return { code, host, people };
 }

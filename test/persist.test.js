@@ -1,447 +1,837 @@
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createStore } from '../src/store.js';
-import { createPersistence, SCHEMA_VERSION } from '../src/persist.js';
-import { silentLog } from '../src/log.js';
-import { fakeTimers } from './helpers/fakeTimers.js';
+import { createPersistence } from '../src/persist.js';
 import { seededRandomInt } from './helpers/rng.js';
-import { startTestServer } from './helpers/server.js';
-import { openSocket, createSession, inviteGuest } from './helpers/wsClient.js';
-import { DAY_MS, person, hostInput } from './helpers/fixtures.js';
-import { createApp } from '../src/app.js';
-
-const LIFETIME = 7 * DAY_MS;
-
-let dir;
-let dbPath;
-
-beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
-  dbPath = path.join(dir, 'sessions.db');
-});
-
-afterEach(() => {
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
-const makeStore = (timers, opts = {}) => createStore({
-  maxSessions: 20, maxParticipants: 50,
-  randomInt: seededRandomInt(42), timers, now: timers.now,
-  onListenerError: (e) => { throw e; },
-  ...opts,
-});
-
-const open = (store, timers) => createPersistence({ dbPath, store, log: silentLog, now: timers?.now });
-
-const tokenOf = (store, code, participantId) =>
-  store.exportSession(code).participants.find((p) => p.id === participantId).token;
-
-// host + invited guests, each with their token
-const room = (store, names, { participate = true } = {}) => {
-  const host = store.createSession(hostInput({ participate }));
-  const guests = names.map((name) => {
-    const { participantId } = store.invite(host.code, host.hostToken, person(name, `${name} fact`));
-    return { name, participantId, token: tokenOf(store, host.code, participantId) };
-  });
-  return { ...host, guests };
-};
-
-const query = (sql, ...params) => {
-  const db = new DatabaseSync(dbPath);
-  try { return db.prepare(sql).all(...params); } finally { db.close(); }
-};
-
-const columns = (table) => query(`PRAGMA table_info(${table})`).map((c) => c.name);
+import { person, hostInput } from './helpers/fixtures.js';
 
 describe('persist', () => {
-  it('mirrors create, invite, remove and draw into sqlite with every field', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
+  const fakeLog = () => {
+    const calls = { info: [], warn: [], error: [], debug: [] };
+    return {
+      info: (...args) => calls.info.push(args),
+      warn: (...args) => calls.warn.push(args),
+      error: (...args) => calls.error.push(args),
+      debug: (...args) => calls.debug.push(args),
+      calls,
+    };
+  };
 
-    const r = room(store, ['Bob', 'Cy', 'Dee']);
-    store.removeParticipant(r.code, r.hostToken, r.guests[1].participantId);
-    store.markOpened(r.code, r.guests[0].participantId);
-    store.markDelivery(r.code, { kind: 'invite', participantId: r.guests[0].participantId, status: 'sent' });
-    store.markDelivery(r.code, { kind: 'organiser', status: 'failed' });
-    store.draw(r.code, r.hostToken);
+  const fixedCode = (prefix = 'TEST') => {
+    let n = 0;
+    return () => `${prefix}-${String(++n).padStart(3, '0')}`;
+  };
 
-    assert.deepEqual(persistence.loadAll(), [store.exportSession(r.code)]);
-    const [row] = persistence.loadAll();
-    assert.equal(row.state, 'submitting');
-    assert.equal(row.host.delivery, 'failed');
-    assert.deepEqual(row.participants.map((p) => p.name), ['Host', 'Bob', 'Dee']);
-    assert.ok(row.participants.every((p) => p.assignedTo && p.email));
-    assert.equal(row.participants[1].opened, true);
-    assert.equal(row.gifts.length, 3);
+  const fixedToken = () => {
+    let n = 0;
+    return () => `token-${String(++n).padStart(3, '0')}`;
+  };
+
+  const fixedId = () => {
+    let n = 0;
+    return () => `id-${String(++n).padStart(3, '0')}`;
+  };
+
+  const makeStore = (opts = {}) => createStore({
+    maxSessions: 20,
+    maxParticipants: 50,
+    randomInt: seededRandomInt(42),
+    genCode: fixedCode(),
+    genToken: fixedToken(),
+    genId: fixedId(),
+    now: () => 1000,
+    onListenerError: (e) => { throw e; },
+    ...opts,
+  });
+
+  it('mirrors create into sqlite with all session fields', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code, hostToken } = store.createSession(hostInput({ event: { name: 'Holiday Party', theme: 'winter', banner: 'snowflake' } }));
+
+    const db = new DatabaseSync(dbPath);
+    const [row] = db.prepare('SELECT * FROM sessions').all();
+    assert.equal(row.code, code);
+    assert.equal(row.host_token, hostToken);
+    assert.equal(row.created_at, 1000);
+    assert.equal(row.state, 'waiting');
+    assert.equal(row.event_name, 'Holiday Party');
+    assert.equal(row.theme, 'winter');
+    assert.equal(row.banner, 'snowflake');
+    assert.deepEqual(JSON.parse(row.board_order), []);
+    db.close();
     persistence.close();
   });
 
-  it('mirrors each later stage: the gift order and the gift emails', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
-    const r = room(store, ['Bob', 'Cy']);
-    store.draw(r.code, r.hostToken);
+  it('mirrors participants_changed on join', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
 
-    store.closeSubmissions(r.code, r.hostToken);
-    let [row] = persistence.loadAll();
-    assert.equal(row.state, 'presenting');
-    assert.deepEqual(row.giftOrder, store.exportSession(r.code).giftOrder);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-    store.closePresentation(r.code, r.hostToken);
-    [row] = persistence.loadAll();
-    assert.equal(row.state, 'concluded');
-    assert.ok(row.participants.every((p) => p.delivery.gift === 'pending'));
-    assert.deepEqual(row, store.exportSession(r.code));
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'likes cats'));
+
+    const db = new DatabaseSync(dbPath);
+    const participants = db.prepare('SELECT * FROM participants WHERE code = ? ORDER BY seq').all(code);
+    assert.equal(participants.length, 2);
+    assert.equal(participants[0].name, 'Host');
+    assert.equal(participants[0].fun_fact, 'hf');
+    assert.equal(participants[0].is_host, 1);
+    assert.equal(participants[1].name, 'Bob');
+    assert.equal(participants[1].fun_fact, 'likes cats');
+    assert.equal(participants[1].is_host, 0);
+    db.close();
     persistence.close();
   });
 
-  it('a fun fact change is mirrored', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
-    const r = room(store, ['Bob']);
-    store.setFunFact(r.code, r.guests[0].token, 'juggles');
-    assert.equal(persistence.loadAll()[0].participants[1].funFact, 'juggles');
+  it('mirrors removed on removeParticipant', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    const { participantId: bobId } = store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.removeParticipant(code, hostToken, bobId);
+
+    const db = new DatabaseSync(dbPath);
+    const participants = db.prepare('SELECT * FROM participants WHERE code = ?').all(code);
+    assert.equal(participants.length, 2);
+    assert.ok(!participants.some((p) => p.name === 'Bob'));
+    db.close();
     persistence.close();
   });
 
-  it('removes a session from the live tables when it is closed or expires', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
+  it('mirrors drawn with assignments', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
 
-    const a = room(store, []);
-    room(store, []);
-    assert.equal(persistence.loadAll().length, 2);
-    store.close(a.code, a.hostToken);
-    assert.equal(persistence.loadAll().length, 1);
-    timers.advance(LIFETIME);
-    assert.equal(persistence.loadAll().length, 0);
-    assert.equal(query('SELECT * FROM participants').length, 0);
-    assert.equal(query('SELECT * FROM gifts').length, 0);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const db = new DatabaseSync(dbPath);
+    const [session] = db.prepare('SELECT * FROM sessions WHERE code = ?').all(code);
+    assert.equal(session.state, 'drawn');
+    const participants = db.prepare('SELECT * FROM participants WHERE code = ?').all(code);
+    assert.ok(participants.every((p) => p.assigned_to !== null));
+    db.close();
     persistence.close();
   });
 
-  it('archives a drawn session on close: each token gets only its own result', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
+  it('mirrors gift_written with gift text', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
 
-    const r = room(store, ['Bob', 'Cy']);
-    store.draw(r.code, r.hostToken);
-    const expected = new Map([[r.hostToken, store.resultFor(r.code, r.participantId)],
-      ...r.guests.map((g) => [g.token, store.resultFor(r.code, g.participantId)])]);
-    store.close(r.code, r.hostToken);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-    for (const [token, result] of expected) assert.deepEqual(persistence.getArchivedResult(r.code, token), result);
-    assert.equal(persistence.getArchivedResult(r.code, 'not-a-real-token'), null);
-    assert.equal(persistence.getArchivedResult(r.code, undefined), null);
-    assert.equal(persistence.getArchivedResult('NOPE-999', r.guests[0].token), null);
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.writeGift(code, hostParticipant.token, 'A wonderful gift!');
+
+    const db = new DatabaseSync(dbPath);
+    const gifts = db.prepare('SELECT * FROM gifts WHERE code = ?').all(code);
+    assert.equal(gifts.length, 1);
+    assert.equal(gifts[0].text, 'A wonderful gift!');
+    assert.equal(gifts[0].opened, 0);
+    db.close();
     persistence.close();
   });
 
-  it('an early close is archived as concluded, with the event, its decoration and the gifts', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
-    const r = room(store, ['Bob', 'Cy']);
-    store.draw(r.code, r.hostToken);
-    store.closeSubmissions(r.code, r.hostToken);
-    const snap = store.exportSession(r.code);
-    timers.advance(1000);
-    store.close(r.code, r.hostToken);
+  it('mirrors opened with board order', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
 
-    const [archived] = query('SELECT * FROM sessions_archive');
-    assert.equal(archived.state, 'concluded');
-    assert.equal(archived.closed_at, 1000);
-    assert.deepEqual(
-      [archived.event_name, archived.end_date, archived.time_zone, archived.ends_at, archived.theme, archived.host_name],
-      [snap.event.name, snap.event.endDate, snap.event.timeZone, snap.event.endsAt, snap.event.theme, 'Host']);
-    assert.deepEqual(JSON.parse(archived.gift_order), snap.giftOrder);
-    const gifts = query('SELECT id, giver_id FROM gifts_archive WHERE archive_id = ? ORDER BY seq', archived.archive_id);
-    assert.deepEqual(gifts.map((g) => ({ id: g.id, giverId: g.giver_id })), snap.gifts);
-    persistence.close();
-  });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  it('the archive never keeps email addresses', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
-    const r = room(store, ['Bob', 'Cy']);
-    store.draw(r.code, r.hostToken);
-    store.close(r.code, r.hostToken);
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
 
-    for (const table of ['sessions_archive', 'participants_archive', 'gifts_archive']) {
-      assert.ok(!columns(table).some((c) => c.includes('email')), table);
-      const dump = JSON.stringify(query(`SELECT * FROM ${table}`));
-      assert.ok(!dump.includes('@example.com'), `${table} contains an email address`);
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, `Gift from ${p.name}`);
     }
+    store.openPresents(code, hostToken);
+
+    const db = new DatabaseSync(dbPath);
+    const [session] = db.prepare('SELECT * FROM sessions WHERE code = ?').all(code);
+    assert.equal(session.state, 'opened');
+    const boardOrder = JSON.parse(session.board_order);
+    assert.equal(boardOrder.length, 3);
+    db.close();
     persistence.close();
   });
 
-  it('a session that closed before the draw is archived with no result', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
-    const r = room(store, ['Bob'], { participate: false });
-    store.close(r.code, r.hostToken);
-    assert.equal(persistence.getArchivedResult(r.code, r.guests[0].token), null);
-    assert.equal(query('SELECT state FROM sessions_archive')[0].state, 'waiting');
+  it('mirrors gift_unwrapped with opened flag', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, `Gift from ${p.name}`);
+    }
+    store.openPresents(code, hostToken);
+    const board = store.board(code);
+    store.unwrapGift(code, hostToken, board[0].id);
+
+    const db = new DatabaseSync(dbPath);
+    const gifts = db.prepare('SELECT * FROM gifts WHERE code = ?').all(code);
+    assert.equal(gifts.filter((g) => g.opened === 1).length, 1);
+    db.close();
     persistence.close();
   });
 
-  it('reusing a closed session code does not leak the old archive into the new one', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers, { genCode: () => 'SAME-123' });
-    const persistence = open(store, timers);
+  it('mirrors delivered state', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
 
-    const first = room(store, ['Bob', 'Cy']);
-    store.draw(first.code, first.hostToken);
-    const firstBob = store.resultFor(first.code, first.guests[0].participantId);
-    store.close(first.code, first.hostToken);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-    const second = room(store, ['Bob', 'Dee']);
-    assert.equal(second.code, first.code);
-    store.draw(second.code, second.hostToken);
-    const secondBob = store.resultFor(second.code, second.guests[0].participantId);
-    store.close(second.code, second.hostToken);
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
 
-    assert.deepEqual(persistence.getArchivedResult(first.code, first.guests[0].token), firstBob);
-    assert.deepEqual(persistence.getArchivedResult(first.code, second.guests[0].token), secondBob);
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, `Gift from ${p.name}`);
+    }
+    store.openPresents(code, hostToken);
+    const board = store.board(code);
+    for (const gift of board) {
+      store.unwrapGift(code, hostToken, gift.id);
+    }
+    store.deliver(code, hostToken);
+
+    const db = new DatabaseSync(dbPath);
+    const [session] = db.prepare('SELECT * FROM sessions WHERE code = ?').all(code);
+    assert.equal(session.state, 'delivered');
+    db.close();
     persistence.close();
   });
 
-  it('a fresh store restores every session from the same file, independently', () => {
-    const timers = fakeTimers();
-    const store = makeStore(timers);
-    const persistence = open(store, timers);
-    const a = room(store, ['Bob', 'Cy']);
-    store.draw(a.code, a.hostToken);
-    store.closeSubmissions(a.code, a.hostToken);
-    const b = room(store, ['Dee', 'Eve']);
-    const c = room(store, ['Fay']);
-    store.close(c.code, c.hostToken);
-    const expected = [store.exportSession(a.code), store.exportSession(b.code)];
-    persistence.close(); // simulates a crash: no 'closed' event, rows stay on disk
+  it('mirrors gift_claimed with claimed flag', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
 
-    const store2 = makeStore(timers);
-    const persistence2 = open(store2, timers);
-    const { restored, expired } = store2.restoreSessions(persistence2.loadAll());
-    assert.deepEqual(restored.sort(), [a.code, b.code].sort());
-    assert.deepEqual(expired, []);
-    for (const snap of expected) assert.deepEqual(store2.exportSession(snap.code), snap);
-    assert.deepEqual(store2.authenticate(a.code, a.hostToken), { role: 'host', participantId: a.participantId });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, `Gift from ${p.name}`);
+    }
+    store.openPresents(code, hostToken);
+    const board = store.board(code);
+    for (const gift of board) {
+      store.unwrapGift(code, hostToken, gift.id);
+    }
+    store.deliver(code, hostToken);
+
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.claimGift(code, hostParticipant.token);
+
+    const db = new DatabaseSync(dbPath);
+    const participants = db.prepare('SELECT * FROM participants WHERE code = ?').all(code);
+    assert.equal(participants.filter((p) => p.claimed === 1).length, 1);
+    assert.equal(participants.find((p) => p.id === participantId).claimed, 1);
+    db.close();
+    persistence.close();
+  });
+
+  it('archives session on close and removes from live tables', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 2000 });
+
+    const { code, hostToken } = store.createSession(hostInput({ participate: true, event: { name: 'Party', theme: 'winter', banner: 'snowflake' } }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, `Gift for ${p.name}`);
+    }
+
+    store.close(code, hostToken);
+
+    const db = new DatabaseSync(dbPath);
+    assert.equal(db.prepare('SELECT * FROM sessions WHERE code = ?').all(code).length, 0);
+    assert.equal(db.prepare('SELECT * FROM participants WHERE code = ?').all(code).length, 0);
+    assert.equal(db.prepare('SELECT * FROM gifts WHERE code = ?').all(code).length, 0);
+
+    const [archived] = db.prepare('SELECT * FROM sessions_archive WHERE code = ?').all(code);
+    assert.equal(archived.code, code);
+    assert.equal(archived.state, 'drawn');
+    assert.equal(archived.event_name, 'Party');
+    assert.equal(archived.theme, 'winter');
+    assert.equal(archived.banner, 'snowflake');
+    assert.equal(archived.closed_at, 2000);
+
+    const archivedParticipants = db.prepare('SELECT * FROM participants_archive WHERE archive_id = ?').all(archived.archive_id);
+    assert.equal(archivedParticipants.length, 3);
+
+    const archivedGifts = db.prepare('SELECT * FROM gifts_archive WHERE archive_id = ?').all(archived.archive_id);
+    assert.equal(archivedGifts.length, 3);
+    db.close();
+    persistence.close();
+  });
+
+  it('getArchivedResult returns gift text for valid code and token', () => {
+    const dbPath = ':memory:';
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 2000 });
+
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    const { participantId: bobId } = store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, `Gift text for ${p.assignedTo}`);
+    }
+
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    const bobParticipant = snap.participants.find((p) => p.id === bobId);
+
+    store.close(code, hostToken);
+
+    const hostResult = persistence.getArchivedResult(code, hostParticipant.token);
+    assert.ok(hostResult);
+    assert.ok(hostResult.text.startsWith('Gift text for'));
+
+    const bobResult = persistence.getArchivedResult(code, bobParticipant.token);
+    assert.ok(bobResult);
+    assert.ok(bobResult.text.startsWith('Gift text for'));
+
+    assert.notEqual(hostResult.text, bobResult.text);
+    persistence.close();
+  });
+
+  it('getArchivedResult returns null for invalid or missing token', () => {
+    const dbPath = ':memory:';
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 2000 });
+
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, 'Gift text');
+    }
+
+    store.close(code, hostToken);
+
+    assert.equal(persistence.getArchivedResult(code, 'invalid-token'), null);
+    assert.equal(persistence.getArchivedResult(code, undefined), null);
+    assert.equal(persistence.getArchivedResult(code, null), null);
+    assert.equal(persistence.getArchivedResult(code, 123), null);
+    assert.equal(persistence.getArchivedResult('WRONG-999', 'token-001'), null);
+    persistence.close();
+  });
+
+  it('getArchivedResult handles multiple archived sessions with same code (newest first)', () => {
+    const dbPath = ':memory:';
+    const log = fakeLog();
+    let codeCounter = 0;
+    const sameCode = () => 'SAME-123';
+    const store = makeStore({ genCode: sameCode });
+    const persistence = createPersistence({ dbPath, store, log, now: () => 2000 + codeCounter * 1000 });
+
+    const { code: code1, hostToken: ht1, participantId: pid1 } = store.createSession(hostInput({ participate: true }));
+    store.join(code1, person('Bob', 'bf'));
+    store.join(code1, person('Cy', 'cf'));
+    store.draw(code1, ht1);
+    const snap1 = store.exportSession(code1);
+    for (const p of snap1.participants) {
+      store.writeGift(code1, p.token, `First session gift for ${p.id}`);
+    }
+    const p1 = snap1.participants.find((p) => p.id === pid1);
+    codeCounter++;
+    store.close(code1, ht1);
+
+    store.dispose();
+    codeCounter++;
+    const { code: code2, hostToken: ht2, participantId: pid2 } = store.createSession(hostInput({ participate: true }));
+    assert.equal(code2, code1);
+    store.join(code2, person('Dee', 'df'));
+    store.join(code2, person('Eve', 'ef'));
+    store.draw(code2, ht2);
+    const snap2 = store.exportSession(code2);
+    for (const p of snap2.participants) {
+      store.writeGift(code2, p.token, `Second session gift for ${p.id}`);
+    }
+    const p2 = snap2.participants.find((p) => p.id === pid2);
+    codeCounter++;
+    store.close(code2, ht2);
+
+    const result1 = persistence.getArchivedResult(code1, p1.token);
+    assert.ok(result1.text.includes('First session'));
+
+    const result2 = persistence.getArchivedResult(code2, p2.token);
+    assert.ok(result2.text.includes('Second session'));
+
+    persistence.close();
+  });
+
+  it('getArchivedResult returns null when participant has no giver', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 2000 });
+
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, 'Gift text');
+    }
+
+    store.close(code, hostToken);
+    persistence.close();
+
+    const db = new DatabaseSync(dbPath);
+    const [archived] = db.prepare('SELECT * FROM sessions_archive WHERE code = ?').all(code);
+    db.prepare('DELETE FROM participants_archive WHERE archive_id = ? AND assigned_to = ?').run(archived.archive_id, participantId);
+    db.close();
+
+    const persistence2 = createPersistence({ dbPath, store, log, now: () => 3000 });
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    assert.equal(persistence2.getArchivedResult(code, hostParticipant.token), null);
     persistence2.close();
   });
 
-  describe('opening the database', () => {
-    it('fails fast with a clear error if the file cannot be created', () => {
-      const store = makeStore(fakeTimers());
-      const badPath = path.join(dir, 'missing-subdir', 'sessions.db');
+  it('getArchivedResult returns null when giver has no gift', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    try {
+      const log = fakeLog();
+      const store = makeStore();
+      const persistence = createPersistence({ dbPath, store, log, now: () => 2000 });
+
+      const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+      store.join(code, person('Bob', 'bf'));
+      store.join(code, person('Cy', 'cf'));
+      store.draw(code, hostToken);
+
+      const snap = store.exportSession(code);
+      for (const p of snap.participants) {
+        store.writeGift(code, p.token, 'Gift text');
+      }
+
+      store.close(code, hostToken);
+      persistence.close();
+
+      const db = new DatabaseSync(dbPath);
+      const [archived] = db.prepare('SELECT * FROM sessions_archive WHERE code = ?').all(code);
+      const participants = db.prepare('SELECT * FROM participants_archive WHERE archive_id = ?').all(archived.archive_id);
+      const me = participants.find((p) => p.id === participantId);
+      const giver = participants.find((p) => p.assigned_to === me.id);
+      db.prepare('DELETE FROM gifts_archive WHERE archive_id = ? AND giver_id = ?').run(archived.archive_id, giver.id);
+      db.close();
+
+      const persistence2 = createPersistence({ dbPath, store, log, now: () => 3000 });
+      const hostParticipant = snap.participants.find((p) => p.id === participantId);
+      assert.equal(persistence2.getArchivedResult(code, hostParticipant.token), null);
+      persistence2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('loadAll returns correct shape for store.restoreSessions', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code, hostToken } = store.createSession(hostInput({ participate: true, event: { name: 'Party', theme: 'winter', banner: 'snowflake' } }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    for (const p of store.exportSession(code).participants) store.writeGift(code, p.token, `gift from ${p.name}`);
+    const snap = store.exportSession(code);
+
+    const loaded = persistence.loadAll();
+    assert.equal(loaded.length, 1);
+    const [session] = loaded;
+
+    assert.equal(session.code, snap.code);
+    assert.equal(session.hostToken, snap.hostToken);
+    assert.equal(session.hostParticipantId, snap.hostParticipantId);
+    assert.equal(session.createdAt, snap.createdAt);
+    assert.equal(session.state, snap.state);
+    assert.deepEqual(session.event, snap.event);
+    assert.deepEqual(session.boardOrder, snap.boardOrder);
+    assert.deepEqual(session.claimed, snap.claimed);
+    assert.deepEqual(session.participants, snap.participants);
+    // gift rows carry no order of their own; compare them as a set
+    const byGiver = (a, b) => (a.giverId < b.giverId ? -1 : 1);
+    assert.deepEqual([...session.gifts].sort(byGiver), [...snap.gifts].sort(byGiver));
+    assert.equal(session.gifts.length, 3);
+
+    persistence.close();
+  });
+
+  it('round-trip: persist -> loadAll -> restore -> exportSession matches original', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store1 = makeStore();
+    const persistence1 = createPersistence({ dbPath, store: store1, log, now: () => 1000 });
+
+    const { code, hostToken } = store1.createSession(hostInput({ participate: true, event: { name: 'Holiday', theme: 'festive', banner: 'tree' } }));
+    store1.join(code, person('Alice', 'af'));
+    store1.join(code, person('Bob', 'bf'));
+    store1.draw(code, hostToken);
+
+    const snap1 = store1.exportSession(code);
+    for (const p of snap1.participants) {
+      store1.writeGift(code, p.token, `Gift for ${p.name}`);
+    }
+    store1.openPresents(code, hostToken);
+    const board = store1.board(code);
+    store1.unwrapGift(code, hostToken, board[0].id);
+
+    const original = store1.exportSession(code);
+    persistence1.close();
+
+    const store2 = makeStore();
+    const persistence2 = createPersistence({ dbPath, store: store2, log, now: () => 1000 });
+    const loaded = persistence2.loadAll();
+    store2.restoreSessions(loaded);
+
+    const restored = store2.exportSession(code);
+    assert.deepEqual(restored, original);
+
+    persistence2.close();
+  });
+
+  it('close() unsubscribes from store events', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code } = store.createSession(hostInput({ participate: false }));
+    persistence.close();
+
+    store.join(code, person('Bob', 'bf'));
+
+    const db = new DatabaseSync(dbPath);
+    const participants = db.prepare('SELECT * FROM participants WHERE code = ?').all(code);
+    assert.equal(participants.length, 0);
+    db.close();
+  });
+
+  it('close() closes database connection', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    try {
+      const log = fakeLog();
+      const store = makeStore();
+      const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+      persistence.close();
+
+      const db = new DatabaseSync(dbPath);
+      db.prepare('SELECT * FROM sessions').all();
+      db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persistSession rolls back on database error', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    try {
+      const log = fakeLog();
+      const store = makeStore();
+      const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+      const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+      store.join(code, person('Bob', 'bf'));
+      store.join(code, person('Cy', 'cf'));
+
+      const db2 = new DatabaseSync(dbPath);
+      db2.exec('DROP TABLE gifts');
+      db2.close();
+
+      store.draw(code, hostToken);
+
+      const snap = store.exportSession(code);
+      for (const p of snap.participants) {
+        store.writeGift(code, p.token, 'Gift text');
+      }
+
+      assert.ok(log.calls.error.length > 0);
+      assert.ok(log.calls.error.some((args) => args[0] === 'persist_failed'));
+
+      persistence.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('removeSession rolls back on archive error', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const log = fakeLog();
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, 'Gift text');
+    }
+
+    const db2 = new DatabaseSync(dbPath);
+    db2.exec('DROP TABLE gifts_archive');
+    db2.close();
+
+    store.close(code, hostToken);
+
+    assert.ok(log.calls.error.length > 0);
+    assert.ok(log.calls.error.some((args) => args[0] === 'archive_failed'));
+
+    const db3 = new DatabaseSync(dbPath);
+    const sessions = db3.prepare('SELECT * FROM sessions WHERE code = ?').all(code);
+    assert.equal(sessions.length, 1);
+    db3.close();
+
+    persistence.close();
+  });
+
+  it('startup fails with bad path', (t) => {
+    // a regular file as the parent folder fails for every user, root included
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'not-a-folder'), '');
+    const badPath = path.join(dir, 'not-a-folder', 'sessions.db');
+
+    assert.throws(
+      () => createPersistence({ dbPath: badPath, store: makeStore(), log: fakeLog(), now: () => 1000 }),
+      (err) => err.message.includes('DB_PATH') && err.message.includes(badPath)
+    );
+  });
+
+  it('startup creates a missing parent folder', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'nested', 'data', 'sessions.db');
+
+    const persistence = createPersistence({ dbPath, store: makeStore(), log: fakeLog(), now: () => 1000 });
+    persistence.close();
+    assert.ok(fs.statSync(dbPath).isFile());
+  });
+
+  it('startup refuses a database from the invite-only build (schema 1)', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE sessions (code TEXT PRIMARY KEY)');
+    db.exec('PRAGMA user_version = 1');
+    db.close();
+
+    assert.throws(
+      () => createPersistence({ dbPath, store: makeStore(), log: fakeLog(), now: () => 1000 }),
+      (err) => err.message.includes('older version') && err.message.includes('schema 1')
+    );
+  });
+
+  it('startup refuses a database from the open-join build (schema 0)', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE sessions (code TEXT PRIMARY KEY)');
+    db.close();
+
+    assert.throws(
+      () => createPersistence({ dbPath, store: makeStore(), log: fakeLog(), now: () => 1000 }),
+      (err) => err.message.includes('older version') && err.message.includes('schema 0')
+    );
+  });
+
+  it('startup fails on user_version mismatch with existing sessions table', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    try {
+      const db = new DatabaseSync(dbPath);
+      db.exec('CREATE TABLE sessions (code TEXT PRIMARY KEY)');
+      db.exec('PRAGMA user_version = 999');
+      db.close();
+
+      const log = fakeLog();
+      const store = makeStore();
+
       assert.throws(
-        () => createPersistence({ dbPath: badPath, store, log: silentLog }),
-        (err) => err.message.includes('DB_PATH') && err.message.includes(badPath),
+        () => createPersistence({ dbPath, store, log, now: () => 1000 }),
+        (err) => err.message.includes('older version')
       );
-    });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-    // root ignores file permissions, e.g. in the Docker test stage
-    it('fails fast if an existing file is read-only', { skip: process.getuid?.() === 0 }, () => {
-      open(makeStore(fakeTimers())).close();
+  it('startup accepts fresh file and sets schema version', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    try {
+      const log = fakeLog();
+      const store = makeStore();
+      const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+
+      const db = new DatabaseSync(dbPath);
+      const { user_version } = db.prepare('PRAGMA user_version').get();
+      assert.equal(user_version, 2);
+
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+      const tableNames = tables.map((t) => t.name);
+      assert.ok(tableNames.includes('sessions'));
+      assert.ok(tableNames.includes('participants'));
+      assert.ok(tableNames.includes('gifts'));
+      assert.ok(tableNames.includes('sessions_archive'));
+      assert.ok(tableNames.includes('participants_archive'));
+      assert.ok(tableNames.includes('gifts_archive'));
+
+      db.close();
+      persistence.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('startup fails on read-only file', { skip: process.getuid?.() === 0 }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    const dbPath = path.join(dir, 'test.db');
+
+    try {
+      const log = fakeLog();
+      const store = makeStore();
+      const persistence = createPersistence({ dbPath, store, log, now: () => 1000 });
+      persistence.close();
+
       fs.chmodSync(dbPath, 0o444);
-      assert.throws(() => open(makeStore(fakeTimers())), /DB_PATH/);
-    });
 
-    it('fails fast on a database from a newer version of the app', () => {
-      const db = new DatabaseSync(dbPath);
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
-      db.close();
-      assert.throws(() => open(makeStore(fakeTimers())), (err) => err.message.includes('DB_PATH') && err.message.includes('newer'));
-    });
-
-    it('createApp refuses to start (never listens) if DB_PATH is not writable', () => {
-      const badPath = path.join(dir, 'missing-subdir', 'sessions.db');
-      assert.throws(() => createApp({ PORT: 0, DB_PATH: badPath, log: silentLog }), (err) => err.message.includes('DB_PATH'));
-    });
-
-    it('a fresh file gets the current schema, and every open is recorded', () => {
-      const timers = fakeTimers();
-      open(makeStore(timers), timers).close();
-      assert.equal(query('PRAGMA user_version')[0].user_version, SCHEMA_VERSION);
-      assert.ok(columns('participants').includes('email'));
-      assert.deepEqual(query('SELECT value FROM app_meta WHERE key = ?', 'opened_at'), [{ value: '0' }]);
-      timers.advance(5000);
-      open(makeStore(timers), timers).close();
-      assert.equal(query('PRAGMA user_version')[0].user_version, SCHEMA_VERSION);
-      assert.deepEqual(query('SELECT value FROM app_meta WHERE key = ?', 'opened_at'), [{ value: '5000' }]);
-    });
-  });
-
-  describe('migration from the open-join schema (version 0)', () => {
-    const V0 = `
-      CREATE TABLE sessions (code TEXT PRIMARY KEY, host_token TEXT NOT NULL, host_participant_id TEXT,
-        created_at INTEGER NOT NULL, state TEXT NOT NULL);
-      CREATE TABLE participants (id TEXT PRIMARY KEY, code TEXT NOT NULL, seq INTEGER NOT NULL, token TEXT NOT NULL,
-        name TEXT NOT NULL, name_key TEXT NOT NULL, fun_fact TEXT NOT NULL, is_host INTEGER NOT NULL, assigned_to TEXT);
-      CREATE INDEX idx_participants_code ON participants(code);
-      CREATE TABLE sessions_archive (archive_id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL,
-        host_token TEXT NOT NULL, host_participant_id TEXT, created_at INTEGER NOT NULL, state TEXT NOT NULL,
-        closed_at INTEGER NOT NULL);
-      CREATE INDEX idx_sessions_archive_code ON sessions_archive(code);
-      CREATE TABLE participants_archive (archive_id INTEGER NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
-        token TEXT NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL, fun_fact TEXT NOT NULL,
-        is_host INTEGER NOT NULL, assigned_to TEXT, PRIMARY KEY (archive_id, id));
-    `;
-
-    function writeV0({ breakIt = false } = {}) {
-      const db = new DatabaseSync(dbPath);
-      db.exec(V0);
-      // a live, drawn open-join session: host -> bob -> cy -> host
-      db.prepare("INSERT INTO sessions VALUES ('LIVE-111', 'tok-host', 'p-host', 1000, 'drawn')").run();
-      const p = db.prepare('INSERT INTO participants VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
-      p.run('p-host', 'LIVE-111', 0, 'tok-host', 'Host', 'host', 'hf', 1, 'p-bob');
-      p.run('p-bob', 'LIVE-111', 1, 'tok-bob', 'Bob', 'bob', 'bf', 0, 'p-cy');
-      p.run('p-cy', 'LIVE-111', 2, 'tok-cy', 'Cy', 'cy', 'cf', 0, 'p-host');
-      // an already archived one
-      db.prepare("INSERT INTO sessions_archive (code, host_token, host_participant_id, created_at, state, closed_at) VALUES ('OLD-222', 'tok-old', NULL, 1, 'drawn', 2)").run();
-      const a = db.prepare('INSERT INTO participants_archive VALUES (1, ?, ?, ?, ?, ?, ?, 0, ?)');
-      a.run('o-ann', 0, 'tok-ann', 'Ann', 'ann', 'af', 'o-ben');
-      a.run('o-ben', 1, 'tok-ben', 'Ben', 'ben', 'bf2', 'o-ann');
-      if (breakIt) db.exec('CREATE VIEW gifts_archive AS SELECT 1');
-      db.close();
+      assert.throws(
+        () => createPersistence({ dbPath, store, log, now: () => 2000 }),
+        (err) => err.message.includes('DB_PATH')
+      );
+    } finally {
+      fs.chmodSync(dbPath, 0o644);
+      fs.rmSync(dir, { recursive: true, force: true });
     }
-
-    it('archives live open-join sessions, so their results stay retrievable, and upgrades the schema', () => {
-      writeV0();
-      const timers = fakeTimers();
-      timers.advance(9000);
-      const persistence = open(makeStore(timers), timers);
-
-      assert.equal(query('PRAGMA user_version')[0].user_version, SCHEMA_VERSION);
-      assert.deepEqual(persistence.loadAll(), []);
-      assert.deepEqual(persistence.getArchivedResult('LIVE-111', 'tok-host'), { assignedName: 'Bob', assignedFunFact: 'bf' });
-      assert.deepEqual(persistence.getArchivedResult('LIVE-111', 'tok-bob'), { assignedName: 'Cy', assignedFunFact: 'cf' });
-      assert.deepEqual(persistence.getArchivedResult('LIVE-111', 'tok-cy'), { assignedName: 'Host', assignedFunFact: 'hf' });
-      assert.deepEqual(persistence.getArchivedResult('OLD-222', 'tok-ann'), { assignedName: 'Ben', assignedFunFact: 'bf2' });
-      const migrated = query("SELECT state, closed_at, event_name FROM sessions_archive WHERE code = 'LIVE-111'");
-      assert.deepEqual(migrated, [{ state: 'drawn', closed_at: 9000, event_name: null }]);
-      for (const table of ['sessions', 'participants', 'gifts']) assert.equal(query(`SELECT * FROM ${table}`).length, 0);
-      assert.ok(columns('sessions').includes('ends_at'));
-      assert.ok(columns('participants').includes('email_key'));
-      assert.ok(columns('sessions_archive').includes('gift_order'));
-      persistence.close();
-    });
-
-    it('the upgraded file works like a fresh one', () => {
-      writeV0();
-      const timers = fakeTimers();
-      const store = makeStore(timers);
-      const persistence = open(store, timers);
-      const r = room(store, ['Bob', 'Cy']);
-      store.draw(r.code, r.hostToken);
-      assert.deepEqual(persistence.loadAll(), [store.exportSession(r.code)]);
-      store.close(r.code, r.hostToken);
-      assert.ok(persistence.getArchivedResult(r.code, r.guests[0].token));
-      persistence.close();
-    });
-
-    it('a failed migration is rolled back and leaves the file as it was', () => {
-      writeV0({ breakIt: true });
-      assert.throws(() => open(makeStore(fakeTimers())), /DB_PATH/);
-      assert.equal(query('PRAGMA user_version')[0].user_version, 0);
-      assert.deepEqual(query('SELECT code, state FROM sessions'), [{ code: 'LIVE-111', state: 'drawn' }]);
-      assert.equal(query('SELECT * FROM participants').length, 3);
-      assert.equal(query('SELECT * FROM sessions_archive').length, 1);
-    });
-  });
-
-  describe('through the app', () => {
-    async function drawnRoom(srv) {
-      const { body: { code, hostToken, participantId } } = await createSession(srv.base);
-      const bob = inviteGuest(srv.app.store, code, hostToken, 'Bob', 'bf');
-      inviteGuest(srv.app.store, code, hostToken, 'Cy', 'cf');
-      const hostWs = await openSocket(srv.wsUrl, { auth: { code, token: hostToken } });
-      await hostWs.next('welcome');
-      hostWs.send({ type: 'start_draw' });
-      await hostWs.next('draw_complete');
-      const hostResult = await hostWs.next('draw_result');
-      await hostWs.close();
-      return { code, hostToken, hostPid: participantId, bob, hostResult };
-    }
-
-    const endInThePast = (code) => {
-      const db = new DatabaseSync(dbPath);
-      db.prepare('UPDATE sessions SET ends_at = ? WHERE code = ?').run(Date.now() - 1000, code);
-      db.close();
-    };
-
-    it('a session survives a full app restart against the same DB_PATH', async () => {
-      const serverA = await startTestServer({ DB_PATH: dbPath });
-      const { code, hostToken, hostPid, bob, hostResult } = await drawnRoom(serverA);
-      // a crash, not a clean shutdown: no 'closed' event, so the rows must survive
-      await serverA.app.close();
-
-      const serverB = await startTestServer({ DB_PATH: dbPath });
-      try {
-        const bobWs = await openSocket(serverB.wsUrl, { auth: { code, token: bob.token } });
-        assert.equal((await bobWs.next('welcome')).state, 'submitting');
-        assert.notEqual((await bobWs.next('draw_result')).assignedName, 'Bob');
-        await bobWs.close();
-
-        const hostWs = await openSocket(serverB.wsUrl, { auth: { code, token: hostToken } });
-        assert.equal((await hostWs.next('welcome')).participantId, hostPid);
-        assert.equal((await hostWs.next('draw_result')).assignedName, hostResult.assignedName);
-        await hostWs.close();
-      } finally {
-        await serverB.close();
-      }
-    });
-
-    it('a session whose end date passed while down is archived, not just dropped', async () => {
-      const serverA = await startTestServer({ DB_PATH: dbPath });
-      const { code, bob } = await drawnRoom(serverA);
-      const bobExpected = serverA.app.store.resultFor(code, bob.pid);
-      await serverA.app.close();
-      endInThePast(code);
-
-      const serverB = await startTestServer({ DB_PATH: dbPath });
-      try {
-        assert.equal(serverB.app.store.size(), 0);
-        assert.equal(serverB.app.persistence.loadAll().length, 0);
-        const res = await fetch(`${serverB.base}/api/sessions/${code}/result?token=${encodeURIComponent(bob.token)}`);
-        assert.equal(res.status, 200);
-        assert.deepEqual(await res.json(), bobExpected);
-      } finally {
-        await serverB.close();
-      }
-    });
-
-    it('GET /api/sessions/:code/result is 404 for a wrong or missing token, and when persistence is disabled', async () => {
-      const serverA = await startTestServer({ DB_PATH: dbPath });
-      const { code, bob } = await drawnRoom(serverA);
-      await serverA.app.close();
-      endInThePast(code);
-
-      const serverB = await startTestServer({ DB_PATH: dbPath });
-      try {
-        assert.equal((await fetch(`${serverB.base}/api/sessions/${code}/result?token=wrong-token`)).status, 404);
-        assert.equal((await fetch(`${serverB.base}/api/sessions/${code}/result`)).status, 404);
-      } finally {
-        await serverB.close();
-      }
-
-      const serverC = await startTestServer({}); // no DB_PATH: persistence disabled
-      try {
-        const res = await fetch(`${serverC.base}/api/sessions/${code}/result?token=${encodeURIComponent(bob.token)}`);
-        assert.equal(res.status, 404);
-      } finally {
-        await serverC.close();
-      }
-    });
   });
 });

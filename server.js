@@ -1,4 +1,4 @@
-// Process entry: config file, listen, signals — see plan-impl.md §10
+// Process entry: config, listen, signals — see plan-impl.md §10
 import { createApp } from './src/app.js';
 import { createLogger } from './src/log.js';
 import { loadConfig } from './src/config.js';

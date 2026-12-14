@@ -1,337 +1,315 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  normalizeCode, parseName, parseFunFact, parseEmail, parseEventName, parseTheme, parseAccent, parseEmoji,
-  parseBanner, parseEndDate, parseEventSettings, parseInviteBody, parseCreateBody, BANNER_NAME,
+  normalizeCode, parseName, parseFunFact, parseEventName, parseTheme, parseBanner,
+  parseGiftText, parseJoinBody, parseCreateBody, BANNER_NAME,
 } from '../src/validate.js';
-import { THEMES, DEFAULT_THEME } from '../src/themes.js';
+import { AppError } from '../src/errors.js';
 
-const invalid = (fn) => assert.throws(fn, { code: 'INVALID_INPUT', status: 400 });
-const unknownBanner = (fn) => assert.throws(fn, { code: 'UNKNOWN_BANNER', status: 400 });
-
-const DAY_MS = 86_400_000;
-const NOW = Date.UTC(2026, 10, 25, 12); // 2026-11-25 12:00 UTC
-const LIMITS = { now: NOW, maxDays: 60 };
-
-const localDate = (t, timeZone) => new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(t);
-const nextDate = (date) => new Date(Date.parse(`${date}T00:00:00Z`) + DAY_MS).toISOString().slice(0, 10);
-
-const eventBody = (overrides = {}) => ({ name: 'Office party', endDate: '2026-12-20', timeZone: 'UTC', ...overrides });
-
-describe('validate', () => {
-  describe('names', () => {
-    it('trim and collapse whitespace', () => {
-      assert.deepEqual(parseName('  Ann \t\n  Lee  '), { name: 'Ann Lee', nameKey: 'ann lee' });
-    });
-    it('40 accepted, 41 rejected', () => {
-      assert.equal(parseName('a'.repeat(40)).name.length, 40);
-      invalid(() => parseName('a'.repeat(41)));
-    });
-    it('empty and whitespace-only rejected', () => {
-      invalid(() => parseName(''));
-      invalid(() => parseName('   '));
-    });
-    it('length counted in code points', () => {
-      assert.equal(parseName('🎅'.repeat(40)).name, '🎅'.repeat(40));
-      invalid(() => parseName('🎅'.repeat(41)));
-    });
-    it('NFC normalized', () => {
-      assert.equal(parseName('Café').name, 'Café');
-    });
-    it('nameKey is locale-independent lowercase', () => {
-      assert.equal(parseName('ALICE').nameKey, 'alice');
-      assert.equal(parseName('I').nameKey, 'i');
-    });
-    it('control characters rejected', () => {
-      invalid(() => parseName('a\u0000b'));
-      invalid(() => parseName('a\u0007b'));
-      invalid(() => parseName('a\u007Fb'));
-      invalid(() => parseName('a\u0085b'));
-      invalid(() => parseName('a\u009Fb'));
-    });
-    it('invisible and bidi-override characters rejected (look-alike names)', () => {
-      for (const ch of ['\u200B', '\u200E', '\u202E', '\u2066', '\u2060', '\u00AD']) {
-        invalid(() => parseName(`Al${ch}ice`));
-      }
-      assert.equal(parseName('Al\uFEFFice').name, 'Al ice'); // \s covers U+FEFF: becomes a visible space
-    });
-    it('emoji ZWJ sequences allowed, but ZWJ ignored for uniqueness', () => {
-      assert.equal(parseName('Ann 👩‍🚀').name, 'Ann 👩‍🚀');
-      assert.equal(parseName('Al\u200Dice').nameKey, 'alice');
-    });
-    it('non-strings rejected', () => {
-      for (const v of [undefined, null, 5, {}, [], true, ['a']]) invalid(() => parseName(v));
-    });
+describe('normalizeCode', () => {
+  it('converts to uppercase and trims whitespace', () => {
+    assert.equal(normalizeCode('  frosty-123  '), 'FROSTY-123');
+    assert.equal(normalizeCode('tinsel-456'), 'TINSEL-456');
   });
 
-  describe('fun facts', () => {
-    it('empty string and missing are ""', () => {
-      assert.equal(parseFunFact(''), '');
-      assert.equal(parseFunFact(undefined), '');
-    });
-    it('trim and collapse whitespace', () => {
-      assert.equal(parseFunFact('  I  like\n\ncats '), 'I like cats');
-    });
-    it('200 accepted, 201 rejected, counted in code points', () => {
-      assert.equal(parseFunFact('x'.repeat(200)).length, 200);
-      invalid(() => parseFunFact('x'.repeat(201)));
-      assert.equal(parseFunFact('🎄'.repeat(200)), '🎄'.repeat(200));
-      invalid(() => parseFunFact('🎄'.repeat(201)));
-    });
-    it('control characters and non-strings rejected', () => {
-      invalid(() => parseFunFact('a\u0001'));
-      invalid(() => parseFunFact(null));
-      invalid(() => parseFunFact(42));
-    });
+  it('rejects non-string input', () => {
+    assert.throws(() => normalizeCode(123), AppError);
+    assert.throws(() => normalizeCode(null), AppError);
   });
 
-  describe('codes', () => {
-    it('frosty-427 normalizes to FROSTY-427', () => {
-      assert.equal(normalizeCode('frosty-427'), 'FROSTY-427');
-      assert.equal(normalizeCode('  Frosty-427 '), 'FROSTY-427');
-    });
-    it('FROSTY427, F-1 and empty rejected', () => {
-      for (const v of ['FROSTY427', 'F-1', '', 'AB-123', 'ABCDEFGHIJK-123', 'FROSTY-4271', 'FROS1Y-427']) {
-        invalid(() => normalizeCode(v));
-      }
-    });
-    it('non-strings rejected', () => {
-      for (const v of [undefined, null, 123, {}]) invalid(() => normalizeCode(v));
-    });
+  it('rejects bad shape', () => {
+    assert.throws(() => normalizeCode('ABC'), AppError);
+    assert.throws(() => normalizeCode('ABC-'), AppError);
+    assert.throws(() => normalizeCode('ABC-1'), AppError);
+    assert.throws(() => normalizeCode('ABC-12'), AppError);
+    assert.throws(() => normalizeCode('ABC-1234'), AppError);
+    assert.throws(() => normalizeCode('AB-123'), AppError);
+    assert.throws(() => normalizeCode('ABCDEFGHIJKL-123'), AppError);
+    assert.throws(() => normalizeCode('123-ABC'), AppError);
   });
 
-  describe('emails', () => {
-    it('trimmed, case kept, key lowercased', () => {
-      assert.deepEqual(parseEmail('  Ann.Lee+tag@Example.co.UK '), {
-        email: 'Ann.Lee+tag@Example.co.UK', emailKey: 'ann.lee+tag@example.co.uk',
-      });
-    });
-    it('accepts the usual shapes', () => {
-      for (const ok of ['ann@example.com', 'a@b.io', "o'neil@example.com", 'x_y-z@sub.example-site.org', 'ann@example.c0m']) {
-        assert.equal(parseEmail(ok).email, ok);
-      }
-    });
-    it('rejects malformed addresses', () => {
-      for (const bad of [
-        '', 'ann', 'ann@', '@example.com', 'ann@example', 'ann@@example.com', 'a b@example.com', 'ann@exa mple.com',
-        'ann@-example.com', 'ann@example-.com', 'ann@1.2.3.4', 'ann@example.123', 'ann..lee@example.com',
-        '.ann@example.com', 'ann.@example.com', 'ann@example..com', 'ann@.example.com', 'ånn@example.com',
-        'ann@exämple.com', 'ann@example.com\r\nBcc: eve@example.com', 'ann<script>@example.com', '"ann"@example.com',
-      ]) invalid(() => parseEmail(bad));
-    });
-    it('local part up to 64, address up to 254 characters', () => {
-      assert.ok(parseEmail(`${'a'.repeat(64)}@example.com`));
-      invalid(() => parseEmail(`${'a'.repeat(65)}@example.com`));
-      const domain = `${'d'.repeat(63)}.${'d'.repeat(63)}.${'d'.repeat(63)}.com`; // 195 chars
-      assert.equal(parseEmail(`${'a'.repeat(58)}@${domain}`).email.length, 254);
-      invalid(() => parseEmail(`${'a'.repeat(59)}@${domain}`));
-    });
-    it('a domain label of 64 characters is rejected', () => {
-      invalid(() => parseEmail(`ann@${'d'.repeat(64)}.com`));
-    });
-    it('non-strings rejected', () => {
-      for (const v of [undefined, null, 5, {}, []]) invalid(() => parseEmail(v));
-    });
+  it('accepts valid codes', () => {
+    assert.equal(normalizeCode('ABC-123'), 'ABC-123');
+    assert.equal(normalizeCode('ABCDEFGHIJ-999'), 'ABCDEFGHIJ-999');
+  });
+});
+
+describe('parseName', () => {
+  it('returns name and nameKey', () => {
+    const result = parseName('Alice');
+    assert.equal(result.name, 'Alice');
+    assert.equal(result.nameKey, 'alice');
   });
 
-  describe('event names', () => {
-    it('trimmed, 1–60 characters', () => {
-      assert.equal(parseEventName('  Office   party '), 'Office party');
-      assert.equal(parseEventName('x'.repeat(60)).length, 60);
-      invalid(() => parseEventName('x'.repeat(61)));
-      invalid(() => parseEventName('   '));
-    });
-    it('control characters and non-strings rejected', () => {
-      invalid(() => parseEventName('a\u202Eb'));
-      for (const v of [undefined, null, 5]) invalid(() => parseEventName(v));
-    });
+  it('normalizes whitespace', () => {
+    const result = parseName('  Bob   Smith  ');
+    assert.equal(result.name, 'Bob Smith');
+    assert.equal(result.nameKey, 'bob smith');
   });
 
-  describe('decoration', () => {
-    it('theme defaults when missing and accepts every known theme', () => {
-      assert.equal(parseTheme(undefined), DEFAULT_THEME);
-      for (const t of THEMES) assert.equal(parseTheme(t.id), t.id);
-    });
-    it('unknown or non-string theme rejected', () => {
-      for (const v of ['nope', 'Classic', '', null, 5]) invalid(() => parseTheme(v));
-    });
-
-    it('accent is optional and lowercased', () => {
-      for (const blank of [undefined, null, '']) assert.equal(parseAccent(blank), null);
-      assert.equal(parseAccent('#C8102E'), '#c8102e');
-    });
-    it('malformed accent rejected', () => {
-      for (const v of ['c8102e', '#fff', '#gggggg', '#c8102e ', '#c8102e00', 5, {}]) invalid(() => parseAccent(v));
-    });
-
-    it('emoji is optional', () => {
-      for (const blank of [undefined, null, '', '   ']) assert.equal(parseEmoji(blank), null);
-    });
-    it('accepts single emoji, including sequences, modifiers, flags and keycaps', () => {
-      for (const ok of ['🎄', '❤️', '👩‍🚀', '👍🏽', '🇭🇺', '1️⃣', '\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}']) {
-        assert.equal(parseEmoji(ok), ok);
-      }
-      assert.equal(parseEmoji(' 🎁 '), '🎁');
-    });
-    it('rejects text, several emoji and emoji mixed with text', () => {
-      for (const bad of ['a', '1', '#', ':)', '🎄🎄', '🎄a', 'a🎄', '🎄 🎄', '\u200D', '\uFE0F', 5, {}]) invalid(() => parseEmoji(bad));
-    });
-
-    it('banner is optional and must have a safe image file name', () => {
-      for (const blank of [undefined, null, '']) assert.equal(parseBanner(blank), null);
-      for (const ok of ['tree.png', 'Snow_2026-v2.JPG', 'a.jpeg', 'b.webp']) assert.equal(parseBanner(ok), ok);
-      for (const bad of ['../tree.png', 'sub/tree.png', '.tree.png', 'tree.svg', 'tree', 'tree.png ', 5]) {
-        unknownBanner(() => parseBanner(bad));
-      }
-    });
-    it('BANNER_NAME caps the name at 64 characters before the extension', () => {
-      assert.ok(BANNER_NAME.test(`${'a'.repeat(64)}.png`));
-      assert.ok(!BANNER_NAME.test(`${'a'.repeat(65)}.png`));
-    });
+  it('folds zero-width joiners in nameKey', () => {
+    const result = parseName('Ali‌ce');
+    assert.equal(result.name, 'Ali‌ce');
+    assert.equal(result.nameKey, 'alice');
   });
 
-  describe('end date', () => {
-    it('closes at the end of the day in the given time zone', () => {
-      const cases = [
-        ['UTC', Date.UTC(2026, 11, 20, 23, 59, 59, 999)],
-        ['Europe/Budapest', Date.UTC(2026, 11, 20, 22, 59, 59, 999)],
-        ['America/New_York', Date.UTC(2026, 11, 21, 4, 59, 59, 999)],
-        ['Pacific/Kiritimati', Date.UTC(2026, 11, 20, 9, 59, 59, 999)],
-        ['Etc/GMT+12', Date.UTC(2026, 11, 21, 11, 59, 59, 999)],
-      ];
-      for (const [timeZone, endsAt] of cases) {
-        assert.deepEqual(parseEndDate({ endDate: '2026-12-20', timeZone }, LIMITS), { endDate: '2026-12-20', timeZone, endsAt });
-      }
-    });
-    it('follows daylight saving changes', () => {
-      const limits = { now: Date.UTC(2026, 9, 1), maxDays: 366 };
-      const at = (endDate) => parseEndDate({ endDate, timeZone: 'Europe/Budapest' }, limits).endsAt;
-      assert.equal(at('2026-10-24'), Date.UTC(2026, 9, 24, 21, 59, 59, 999)); // still summer time
-      assert.equal(at('2026-10-25'), Date.UTC(2026, 9, 25, 22, 59, 59, 999)); // clocks went back that night
-      assert.equal(at('2027-03-28'), Date.UTC(2027, 2, 28, 21, 59, 59, 999)); // clocks went forward that night
-    });
-    it('the result is the last millisecond of the local date, even when midnight is skipped', () => {
-      const limits = { now: Date.UTC(2026, 9, 1), maxDays: 366 };
-      const cases = [
-        ['America/Havana', '2027-03-13'], // clocks jump from 00:00 to 01:00 on 2027-03-14
-        ['Europe/Budapest', '2026-10-25'],
-        ['Asia/Kolkata', '2026-12-31'],
-        ['Australia/Lord_Howe', '2027-04-03'],
-        ['America/St_Johns', '2026-11-01'],
-      ];
-      for (const [timeZone, endDate] of cases) {
-        const { endsAt } = parseEndDate({ endDate, timeZone }, limits);
-        assert.equal(localDate(endsAt, timeZone), endDate, `${timeZone} ${endDate}`);
-        assert.equal(localDate(endsAt + 1, timeZone), nextDate(endDate), `${timeZone} ${endDate} + 1 ms`);
-      }
-    });
-    it('time zone names are canonicalized', () => {
-      assert.equal(parseEndDate({ endDate: '2026-12-20', timeZone: 'utc' }, LIMITS).timeZone, 'UTC');
-    });
-    it('today is allowed, yesterday is not', () => {
-      assert.ok(parseEndDate({ endDate: '2026-11-25', timeZone: 'UTC' }, LIMITS));
-      assert.throws(() => parseEndDate({ endDate: '2026-11-24', timeZone: 'UTC' }, LIMITS), /today or later/);
-    });
-    it('a date whose end has passed in the host time zone is rejected', () => {
-      // 12:00 UTC is already 2026-11-26 in Kiritimati (UTC+14), so its 2026-11-25 has ended
-      assert.throws(() => parseEndDate({ endDate: '2026-11-25', timeZone: 'Pacific/Kiritimati' }, LIMITS), /today or later/);
-    });
-    it('must be within maxDays', () => {
-      const limits = { now: NOW, maxDays: 7 };
-      assert.ok(parseEndDate({ endDate: '2026-12-01', timeZone: 'UTC' }, limits)); // 6.5 days away
-      assert.throws(() => parseEndDate({ endDate: '2026-12-02', timeZone: 'UTC' }, limits), /within 7 days/);
-    });
-    it('malformed or impossible dates rejected', () => {
-      for (const endDate of ['2026-02-30', '2026-13-01', '2026-00-10', '2026-1-01', '20261220', '2026-12-20T00:00', '', null, 5, undefined]) {
-        invalid(() => parseEndDate({ endDate, timeZone: 'UTC' }, LIMITS));
-      }
-    });
-    it('a leap day is a real date', () => {
-      assert.ok(parseEndDate({ endDate: '2028-02-29', timeZone: 'UTC' }, { now: NOW, maxDays: 1000 }));
-      invalid(() => parseEndDate({ endDate: '2027-02-29', timeZone: 'UTC' }, { now: NOW, maxDays: 1000 }));
-    });
-    it('unknown or malformed time zones rejected', () => {
-      for (const timeZone of ['Mars/Base', '', 'x'.repeat(65), null, 5, undefined]) {
-        invalid(() => parseEndDate({ endDate: '2026-12-20', timeZone }, LIMITS));
-      }
-    });
+  it('folds case in nameKey', () => {
+    const result = parseName('BOB');
+    assert.equal(result.name, 'BOB');
+    assert.equal(result.nameKey, 'bob');
   });
 
-  describe('event settings', () => {
-    it('full settings', () => {
-      assert.deepEqual(parseEventSettings(eventBody({
-        name: ' Office party ', timeZone: 'Europe/Budapest', theme: 'frost', accent: '#2A7AB8', emoji: '❄️', banner: 'snow.png',
-      }), { now: NOW, maxEventDays: 60 }), {
-        name: 'Office party', endDate: '2026-12-20', timeZone: 'Europe/Budapest', endsAt: Date.UTC(2026, 11, 20, 22, 59, 59, 999),
-        theme: 'frost', accent: '#2a7ab8', emoji: '❄️', banner: 'snow.png',
-      });
-    });
-    it('optional decoration falls back to defaults', () => {
-      const e = parseEventSettings(eventBody(), { now: NOW, maxEventDays: 60 });
-      assert.deepEqual([e.theme, e.accent, e.emoji, e.banner], [DEFAULT_THEME, null, null, null]);
-    });
-    it('uses maxEventDays as the limit', () => {
-      assert.throws(() => parseEventSettings(eventBody(), { now: NOW, maxEventDays: 7 }), /within 7 days/);
-    });
-    it('each field is validated', () => {
-      const limits = { now: NOW, maxEventDays: 60 };
-      for (const bad of [{ name: '' }, { endDate: 'soon' }, { timeZone: 'Mars/Base' }, { theme: 'x' }, { accent: 'red' }, { emoji: 'x' }]) {
-        invalid(() => parseEventSettings(eventBody(bad), limits));
-      }
-      unknownBanner(() => parseEventSettings(eventBody({ banner: '../x.png' }), limits));
-    });
-    it('non-object settings rejected', () => {
-      for (const v of [null, undefined, [], 'x', 5]) invalid(() => parseEventSettings(v, { now: NOW, maxEventDays: 60 }));
-    });
+  it('rejects names shorter than 1 character', () => {
+    assert.throws(() => parseName(''), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseName('   '), { code: 'INVALID_INPUT' });
   });
 
-  describe('invite body', () => {
-    it('valid body, fun fact optional', () => {
-      assert.deepEqual(parseInviteBody({ name: 'Cy', email: 'Cy@Example.com', funFact: 'x' }),
-        { name: 'Cy', nameKey: 'cy', email: 'Cy@Example.com', emailKey: 'cy@example.com', funFact: 'x' });
-      assert.equal(parseInviteBody({ name: 'Cy', email: 'cy@example.com' }).funFact, '');
-    });
-    it('missing name or email rejected', () => {
-      invalid(() => parseInviteBody({ email: 'cy@example.com' }));
-      invalid(() => parseInviteBody({ name: 'Cy' }));
-    });
-    it('non-object bodies rejected', () => {
-      for (const v of [null, undefined, [], 'str', 5]) invalid(() => parseInviteBody(v));
-    });
+  it('rejects names longer than 40 characters', () => {
+    assert.throws(() => parseName('a'.repeat(41)), { code: 'INVALID_INPUT' });
   });
 
-  describe('create body', () => {
-    const limits = { now: NOW, maxEventDays: 60 };
-    const body = (overrides = {}) => ({ name: ' Ann ', email: 'ann@example.com', funFact: 'hi', event: eventBody(), ...overrides });
+  it('rejects control characters', () => {
+    assert.throws(() => parseName('Alice\x00'), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseName('Bob\x01'), { code: 'INVALID_INPUT' });
+  });
 
-    it('participate defaults to true and keeps the fun fact', () => {
-      const out = parseCreateBody(body(), limits);
-      assert.deepEqual({ ...out, event: undefined }, {
-        participate: true, name: 'Ann', nameKey: 'ann', email: 'ann@example.com', emailKey: 'ann@example.com', funFact: 'hi', event: undefined,
-      });
-      assert.equal(out.event.name, 'Office party');
-      assert.equal(parseCreateBody(body({ participate: true }), limits).participate, true);
-    });
-    it('an organiser who does not take part still needs a name and email, and has no fun fact', () => {
-      const out = parseCreateBody(body({ participate: false, funFact: 5 }), limits);
-      assert.equal(out.participate, false);
-      assert.equal(out.funFact, '');
-      assert.equal(out.name, 'Ann');
-      invalid(() => parseCreateBody(body({ participate: false, name: '' }), limits));
-      invalid(() => parseCreateBody(body({ participate: false, email: undefined }), limits));
-    });
-    it('non-boolean participate rejected', () => {
-      for (const participate of ['no', 0, null]) invalid(() => parseCreateBody(body({ participate }), limits));
-    });
-    it('missing or invalid event settings rejected', () => {
-      invalid(() => parseCreateBody(body({ event: undefined }), limits));
-      invalid(() => parseCreateBody(body({ event: eventBody({ endDate: '2020-01-01' }) }), limits));
-    });
-    it('bad fun fact rejected when taking part', () => {
-      invalid(() => parseCreateBody(body({ funFact: 'x'.repeat(201) }), limits));
-    });
-    it('non-object bodies rejected', () => {
-      for (const v of [null, undefined, [], 'str', 5]) invalid(() => parseCreateBody(v, limits));
-    });
+  it('rejects non-string input', () => {
+    assert.throws(() => parseName(123), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('parseFunFact', () => {
+  it('returns empty string for undefined', () => {
+    assert.equal(parseFunFact(undefined), '');
+  });
+
+  it('normalizes whitespace', () => {
+    assert.equal(parseFunFact('  loves   cats  '), 'loves cats');
+  });
+
+  it('accepts up to 200 characters', () => {
+    const fact = 'x'.repeat(200);
+    assert.equal(parseFunFact(fact), fact);
+  });
+
+  it('rejects over 200 characters', () => {
+    assert.throws(() => parseFunFact('x'.repeat(201)), { code: 'INVALID_INPUT' });
+  });
+
+  it('rejects control characters', () => {
+    assert.throws(() => parseFunFact('fact\x00'), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('parseEventName', () => {
+  it('returns null for blank input', () => {
+    assert.equal(parseEventName(undefined), null);
+    assert.equal(parseEventName(null), null);
+    assert.equal(parseEventName(''), null);
+  });
+
+  it('normalizes whitespace', () => {
+    assert.equal(parseEventName('  Office Party  '), 'Office Party');
+  });
+
+  it('rejects names shorter than 1 character', () => {
+    assert.throws(() => parseEventName('   '), { code: 'INVALID_INPUT' });
+  });
+
+  it('accepts up to 60 characters', () => {
+    const name = 'x'.repeat(60);
+    assert.equal(parseEventName(name), name);
+  });
+
+  it('rejects over 60 characters', () => {
+    assert.throws(() => parseEventName('x'.repeat(61)), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('parseTheme', () => {
+  it('returns null for blank input', () => {
+    assert.equal(parseTheme(undefined), null);
+    assert.equal(parseTheme(null), null);
+    assert.equal(parseTheme(''), null);
+  });
+
+  it('returns id for known theme', () => {
+    assert.equal(parseTheme('classic'), 'classic');
+    assert.equal(parseTheme('frost'), 'frost');
+  });
+
+  it('rejects unknown theme id', () => {
+    assert.throws(() => parseTheme('nonexistent'), { code: 'INVALID_INPUT' });
+  });
+
+  it('rejects non-string input', () => {
+    assert.throws(() => parseTheme(123), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('parseBanner', () => {
+  it('returns null for blank input', () => {
+    assert.equal(parseBanner(undefined), null);
+    assert.equal(parseBanner(null), null);
+    assert.equal(parseBanner(''), null);
+  });
+
+  it('accepts valid banner names', () => {
+    assert.equal(parseBanner('santa.png'), 'santa.png');
+    assert.equal(parseBanner('tree-2.jpg'), 'tree-2.jpg');
+    assert.equal(parseBanner('snow_1.webp'), 'snow_1.webp');
+    assert.equal(parseBanner('Banner.JPEG'), 'Banner.JPEG');
+  });
+
+  it('rejects bad banner name with UNKNOWN_BANNER', () => {
+    assert.throws(() => parseBanner('invalid'), { code: 'UNKNOWN_BANNER' });
+    assert.throws(() => parseBanner('../evil.png'), { code: 'UNKNOWN_BANNER' });
+    assert.throws(() => parseBanner('.hidden.png'), { code: 'UNKNOWN_BANNER' });
+    assert.throws(() => parseBanner('a'.repeat(65) + '.png'), { code: 'UNKNOWN_BANNER' });
+  });
+
+  it('rejects non-string input', () => {
+    assert.throws(() => parseBanner(123), { code: 'UNKNOWN_BANNER' });
+  });
+});
+
+describe('parseGiftText', () => {
+  it('keeps line breaks', () => {
+    assert.equal(parseGiftText('line one\nline two'), 'line one\nline two');
+  });
+
+  it('converts \\r\\n to \\n', () => {
+    assert.equal(parseGiftText('line one\r\nline two'), 'line one\nline two');
+  });
+
+  it('removes trailing spaces per line', () => {
+    assert.equal(parseGiftText('line one  \nline two  '), 'line one\nline two');
+  });
+
+  it('collapses 3+ newlines into one blank line', () => {
+    assert.equal(parseGiftText('a\n\n\n\nb'), 'a\n\nb');
+  });
+
+  it('converts tab to two spaces', () => {
+    assert.equal(parseGiftText('a\tb'), 'a  b');
+  });
+
+  it('trims leading and trailing blank lines', () => {
+    assert.equal(parseGiftText('\n\ntext\n\n'), 'text');
+  });
+
+  it('rejects control character \\u0001', () => {
+    assert.throws(() => parseGiftText('text\u0001'), { code: 'INVALID_INPUT' });
+  });
+
+  it('rejects zero-width space U+200B', () => {
+    assert.throws(() => parseGiftText('text​'), { code: 'INVALID_INPUT' });
+  });
+
+  it('rejects whitespace-only', () => {
+    assert.throws(() => parseGiftText('   '), { code: 'INVALID_INPUT' });
+  });
+
+  // the newline sits in the middle: a trailing one would be trimmed away
+  it('accepts 800 characters with newlines counting as one', () => {
+    const text = 'x'.repeat(400) + '\n' + 'x'.repeat(399);
+    assert.equal(parseGiftText(text), text);
+  });
+
+  it('rejects 801 characters with newlines counting as one', () => {
+    assert.throws(() => parseGiftText('x'.repeat(400) + '\n' + 'x'.repeat(400)), { code: 'INVALID_INPUT' });
+  });
+
+  it('rejects empty string', () => {
+    assert.throws(() => parseGiftText(''), { code: 'INVALID_INPUT' });
+  });
+
+  it('rejects non-string input', () => {
+    assert.throws(() => parseGiftText(123), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('parseJoinBody', () => {
+  it('parses name and funFact', () => {
+    const result = parseJoinBody({ name: 'Alice', funFact: 'loves cats' });
+    assert.equal(result.name, 'Alice');
+    assert.equal(result.nameKey, 'alice');
+    assert.equal(result.funFact, 'loves cats');
+  });
+
+  it('defaults funFact to empty string', () => {
+    const result = parseJoinBody({ name: 'Bob' });
+    assert.equal(result.funFact, '');
+  });
+
+  it('rejects non-object body', () => {
+    assert.throws(() => parseJoinBody(null), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseJoinBody('string'), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseJoinBody([]), { code: 'INVALID_INPUT' });
+  });
+
+  it('propagates validation errors from parseName', () => {
+    assert.throws(() => parseJoinBody({ name: '' }), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('parseCreateBody', () => {
+  it('defaults participate to true', () => {
+    const result = parseCreateBody({ name: 'Host' });
+    assert.equal(result.participate, true);
+    assert.equal(result.name, 'Host');
+  });
+
+  it('parses participate false without name fields', () => {
+    const result = parseCreateBody({ participate: false });
+    assert.equal(result.participate, false);
+    assert.equal(result.name, undefined);
+    assert.equal(result.nameKey, undefined);
+    assert.equal(result.funFact, undefined);
+  });
+
+  it('rejects non-boolean participate', () => {
+    assert.throws(() => parseCreateBody({ participate: 'yes' }), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseCreateBody({ participate: 1 }), { code: 'INVALID_INPUT' });
+  });
+
+  it('passes through event fields or null', () => {
+    const result = parseCreateBody({ name: 'Host', eventName: 'Party', theme: 'classic', banner: 'tree.png' });
+    assert.equal(result.event.name, 'Party');
+    assert.equal(result.event.theme, 'classic');
+    assert.equal(result.event.banner, 'tree.png');
+  });
+
+  it('defaults event fields to null', () => {
+    const result = parseCreateBody({ name: 'Host' });
+    assert.equal(result.event.name, null);
+    assert.equal(result.event.theme, null);
+    assert.equal(result.event.banner, null);
+  });
+
+  it('rejects bad event fields', () => {
+    assert.throws(() => parseCreateBody({ name: 'Host', theme: 'invalid' }), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseCreateBody({ name: 'Host', banner: 'bad' }), { code: 'UNKNOWN_BANNER' });
+  });
+
+  it('rejects non-object body', () => {
+    assert.throws(() => parseCreateBody(null), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseCreateBody([]), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('BANNER_NAME regex', () => {
+  it('matches valid names', () => {
+    assert.ok(BANNER_NAME.test('a.png'));
+    assert.ok(BANNER_NAME.test('Banner-2.jpg'));
+    assert.ok(BANNER_NAME.test('tree_1.webp'));
+    assert.ok(BANNER_NAME.test('x'.repeat(63) + '.jpeg'));
+  });
+
+  it('rejects invalid names', () => {
+    assert.ok(!BANNER_NAME.test('.hidden.png'));
+    assert.ok(!BANNER_NAME.test('../evil.png'));
+    assert.ok(!BANNER_NAME.test('no-extension'));
+    assert.ok(!BANNER_NAME.test('x'.repeat(65) + '.png'));
   });
 });

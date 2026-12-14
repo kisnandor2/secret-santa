@@ -1,20 +1,20 @@
 # Secret Santa
 
 A small self-hosted web app for a remote Secret Santa draw. One container, no
-database, no accounts and no email. Everything lives in memory and disappears when
-the session ends or the container stops.
+accounts and no email. Sessions are persisted to SQLite so they survive a restart.
 
 - The **host** creates a session and shares the code or link. By default the host
   takes part in the draw too. Tick "I do NOT participate" to only organise.
-- **Participants** join with a name and a fun fact, then wait.
-- The host clicks **Draw**. Everyone sees only their own match: a name plus that
-  person's fun fact. Nobody, including the host, sees the full list. The host's own
-  match stays hidden until they click "Reveal my match", which is handy if their
-  screen is shared on a call.
+- **Participants** join with a name and a fun fact (anyone with the session code
+  can join).
+- The host clicks **Draw**. Each giver writes a text gift (1–800 characters) for
+  their match. The host opens the presents one by one, then delivers them. Each
+  receiver opens their own gift.
 - Everyone is placed in one random circle, so nobody draws themselves and no two
   people draw each other.
-- A session expires 120 minutes after it was created, or when the host clicks
-  "End session".
+- Sessions never expire. Only the host ends a session.
+- Closed sessions are archived. A participant who still has their token can look
+  up their gift later.
 
 ## Quick start
 
@@ -29,11 +29,21 @@ Open `http://<server>:81/` (or your chosen port) and share that address.
 
 ```bash
 docker compose logs -f     # follow logs
-docker compose down        # stop (ends every session!)
+docker compose down        # stop
 ```
 
-> **Don't restart during the event.** Sessions live only in memory, so a
-> restart or `docker compose down` ends every session, including finished draws.
+Sessions are persisted to SQLite in the `santa-data` volume, so they survive a
+restart and `docker compose down`. `docker compose down -v` deletes the volume,
+and with it every session and archived gift.
+
+### Upgrading from an older version
+
+The database layout changed, and the app refuses to start on a database written
+by an older version rather than guess at it. Move the old file aside once:
+
+```bash
+docker compose run --rm --entrypoint sh santa -c 'mv /data/sessions.db /data/sessions-old.db'
+```
 
 ## Deploying on a server: things to check
 
@@ -62,6 +72,10 @@ interfaces, on port 81 by default.
      The server pings every 30 s.
    - Use the proxy for HTTPS if the server is reachable from the internet. On a
      trusted internal network, plain HTTP on 81 is fine.
+   - **Hosting does not work behind a proxy.** The app decides who may create a
+     session from the address of the connection, and behind a proxy every
+     connection comes from the proxy. Forwarded-for headers are deliberately not
+     trusted.
 5. **Test from a different machine**, not from the server itself:
    ```bash
    curl http://<server-ip>:81/healthz     # -> {"ok":true,"sessions":0}
@@ -90,28 +104,50 @@ Publishing options are read from the shell, or from a `.env` file next to
 | `HOST_PORT` | `81` | Published port. `./start.sh <port>` sets it. |
 | `HOST_BIND` | `0.0.0.0` | Host address to publish on. Use `127.0.0.1` behind a local reverse proxy. |
 
-App settings go under `environment:` in `docker-compose.yml`:
+App settings live in `config/santa.json` (see `config/santa.example.json`):
 
-| Variable | Default | Meaning |
+| Key | Default | Meaning |
 |---|---|---|
-| `SESSION_TTL_MIN` | `120` | Session lifetime in minutes |
-| `MAX_SESSIONS` | `20` | Sessions that can exist at once |
-| `MAX_PARTICIPANTS` | `50` | Per session, host included |
-| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+| `server.port` | `3000` | HTTP listen port inside the container |
+| `server.logLevel` | `info` | `debug`, `info`, `warn` or `error` |
+| `limits.maxSessions` | `20` | Sessions that can exist at once |
+| `limits.maxParticipants` | `50` | Per session, host included |
+| `hosting.allowedIps` | `[]` | IP addresses that may create sessions, on top of `127.0.0.1` and `::1` |
+| `storage.dbPath` | `data/sessions.db` | SQLite file for sessions and the archive; its folder is created if missing |
+| `storage.bannerDir` | none | Folder with banner images (png/jpg/webp, at most 1 MB each); without it there are no banners |
 
-The logs never contain names, fun facts, tokens or assignments.
+The example file uses the container paths `/data/sessions.db` and `/banners`.
+The config file is read at startup only.
+
+Only the listed addresses see the **Host** option, and the server refuses to
+create a session from anywhere else. Inside Docker, a browser on the server
+itself does not count as `127.0.0.1`: it arrives through Docker's network, so
+host from an allowed address instead.
+
+Back up the `santa-data` volume if you want to keep results for good. Treat the
+backup as secret: it holds every name, gift, token and the full draw.
+
+The logs never contain names, fun facts, tokens, assignments or gift text.
 
 ## Development
 
-Requires Node 24.
+Requires Node 24 or newer. `npm start` reads `config/santa.json` like the
+container does; for a local run, a file with only `{}` is enough: the database
+goes to `data/sessions.db` (git-ignored), there are no banners, and only
+localhost may host.
 
 ```bash
 npm install
+echo '{}' > config/santa.json      # once, local settings
 npm start                          # http://localhost:3000
 npm test                           # unit and integration tests (~3 s)
+node --test test/store.test.js     # run one file
 npm run test:e2e                   # browser tests (Playwright; needs Chromium or Chrome)
 docker build --target test .       # run the test suite inside Docker
 ```
+
+The browser tests are currently out of date until the client is updated for the
+gift stages.
 
 Design and technical details are in [`plan.md`](plan.md) and
 [`plan-impl.md`](plan-impl.md).

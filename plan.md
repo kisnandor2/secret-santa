@@ -21,18 +21,19 @@ the event.
 
 ## High-level flow
 1. Landing page: "I am HOST" / "I am PARTICIPANT".
-2. **Host** → create screen: name + fun fact fields, plus the
-   **"I do NOT participate"** checkbox (unchecked by default; ticking it hides
-   and skips the name and fun fact fields) → "Create session" → server generates
-   a short session code (e.g. `FROSTY-427`) and a secret host token. If the
-   host participates, the server also adds them as a participant →
-   host's browser stores the host token in `sessionStorage` + `localStorage` (see plan-impl.md §8.3)
-   (survives tab close, not just refresh) → host is shown the code to share
-   and a live waiting-room view.
+2. **Host** → create screen: optional event name, theme (classic/frost/cabin/minimal)
+   and banner image. Name + fun fact fields, plus the **"I do NOT participate"**
+   checkbox (unchecked by default; ticking it hides and skips the name and fun
+   fact fields) → "Create session" → server generates a short session code
+   (e.g. `FROSTY-427`) and a secret host token. If the host participates, the
+   server also adds them as a participant → host's browser stores the host token
+   in `sessionStorage` + `localStorage` (see plan-impl.md §8.3) (survives tab
+   close, not just refresh) → host is shown the code to share and a live
+   waiting-room view.
 3. **Participant** → enters the session code → enters name → enters a fun fact
    → joins → server generates a secret participant token → browser stores it in
    `sessionStorage` + `localStorage` → participant sees a waiting screen
-   ("Waiting for the host to draw...").
+   ("Waiting for the host to draw..."). Anyone with the session code can join.
 4. **Waiting room** (host view): live list of joined participants + their fun
    facts, updating in real time. Shows count (e.g. "7 joined") and each
    person's connection status. A participating host appears in the list
@@ -44,28 +45,25 @@ the event.
    - Validates and flips `state` to `"drawn"` synchronously (first request
      wins, no more joins or removals).
    - Computes the assignment (see Draw algorithm).
-   - Sends each connected participant **only their own** `draw_result`.
-   - Sends the host a `draw_complete`, plus the host's **own**
-     `draw_result` if they participate. The server never sends the host the
-     full mapping.
-6. Each participant's page shows a reveal animation (gift box / card flip)
-   with their assigned person's name + fun fact. Nobody, the host included,
-   ever receives the full mapping.
-   - **The host's result is not shown automatically.** The host's screen is
-     likely being shared on the call, so the host view shows "Draw complete ✓"
-     and a **"Reveal my match"** button. Only clicking it plays the gift-box
-     reveal. A "Hide" button covers it again.
-7. The session is deleted from memory **120 minutes after creation** or when the
-   host clicks "End session", whichever comes first. Nothing is written to disk.
+   - Each participant learns only their own match: a name and fun fact. The
+     server never sends the host the full mapping.
+6. **Gift writing** (drawn stage): each giver writes a text gift (1–800 characters)
+   for their match. They may rewrite it until the host opens the presents. The
+   host sees one wrapped box per submitted gift and a counter of gifts still
+   expected (or "All in").
+7. **Opening presents** (opened stage): the host opens the presents one by one.
+   Each box unwraps to show its text. The board order is shuffled once at opening.
+8. **Delivery** (delivered stage): every gift has been opened. Each receiver sees
+   one wrapped gift of their own and opens it themselves. The host sees each
+   participant as waiting or opened.
+9. The session is ended only when the host clicks "End session". Sessions never
+   expire. When a session closes, it is archived. A participant who still has
+   their token can look up their gift later via the archive.
 
 ## Why this architecture
-- Only one container, no external services, no email — matches the
-  constraints (no DB, deploy once, run briefly, tear down).
-- Real-time join/draw updates need a live channel → WebSocket.
-- In-memory state is sufficient: the event lives within one container's
-  lifetime. **Known trade-off:** if the container restarts mid-event, the
-  session is lost and the host must start a new one. That's acceptable for
-  a 10-minute event; don't add persistence.
+- One container, no external services, no email — simple to deploy and tear down.
+- Real-time updates need a live channel → WebSocket.
+- Sessions are persisted to SQLite so they survive a restart.
 - Tokens (not names) are the identity credential, so nobody can "become"
   someone else by typing their name.
 
@@ -75,7 +73,7 @@ the event.
   that switches views by state. `canvas-confetti` is **vendored** into
   `public/vendor/` (don't load it from a CDN — the server may not have
   internet access, and the event shouldn't depend on a third party).
-- **Storage**: In-memory only.
+- **Storage**: SQLite (Node's built-in `node:sqlite`).
 - **Tests**: Node's built-in `node:test` + `node:assert`, with no test
   framework dependency. Integration tests use Node's global `fetch` and the
   `ws` client. Optional browser smoke test with Playwright (dev dependency only).
@@ -114,29 +112,33 @@ timer functions, and returns plain data and events. `app.js` translates
 those into HTTP responses and WS messages. Tests can then use a seeded RNG and
 `node:test`'s `mock.timers` for TTL behaviour.
 
-## Data model (in-memory)
+## Data model
 ```js
 Session {
   code: "FROSTY-427",
   hostToken: "<random 128-bit hex>",
   createdAt: timestamp,
-  state: "waiting" | "drawn",       // closed sessions are simply deleted
+  state: "waiting" | "drawn" | "opened" | "delivered",
   hostParticipantId: id | null,     // null when host ticked "I do NOT participate"
+  event: { name: string | null, theme: string | null, banner: string | null },
   participants: Map<id, {
     id: "uuid",
     token: "<random 128-bit hex>",  // secret, held by that participant's browser
     name: "Alice",
+    nameKey: "alice",               // for uniqueness checks
     funFact: "Once met a penguin",
-    sockets: Set<WebSocket>,        // a person may have >1 tab open; connected = size > 0
+    isHost: boolean,
     assignedTo: id | null
   }>,
-  hostSockets: Set<WebSocket>,
-  expiryTimer
+  gifts: Map<giverId, { id, text, opened }>,
+  boardOrder: id[],                 // shuffled once at opening
+  claimed: Set<id>                  // receivers who opened their own gift
 }
 ```
-`Map<code, Session>` holds all sessions. Tokens come from `crypto.randomBytes`
-and codes from `crypto.randomInt`, never `Math.random`. Compare tokens with
-`crypto.timingSafeEqual` (cheap to do, so no reason not to).
+`Map<code, Session>` holds all sessions in memory. Sessions are mirrored to
+SQLite for restart survival. Tokens come from `crypto.randomBytes` and codes
+from `crypto.randomInt`, never `Math.random`. Compare tokens with
+`crypto.timingSafeEqual`.
 
 ## Input validation
 - `name`: trimmed, 1–40 chars. Uniqueness is checked **case-insensitively
@@ -154,9 +156,13 @@ and codes from `crypto.randomInt`, never `Math.random`. Compare tokens with
 HTTP:
 | Method & path | Body | Success | Errors |
 |---|---|---|---|
-| `POST /api/sessions` | `{ participate: true, name, funFact }` or `{ participate: false }` | `201 { code, hostToken }` | `400` invalid input (name required when participating), `503` session limit |
-| `POST /api/sessions/:code/join` | `{ name, funFact }` | `201 { participantId, token }` | `400` invalid input, `404` no session, `409` name taken / already drawn / full |
-| `GET /healthz` | – | `200 ok` | – |
+| `POST /api/sessions` | `{ participate?: boolean, name?, funFact?, eventName?, theme?, banner? }` | `201 { code, hostToken, participantId: id \| null }` | `400` invalid input, `403` host not allowed, `503` session limit |
+| `POST /api/sessions/:code/join` | `{ name, funFact }` | `201 { code, participantId, token }` | `400` invalid input, `404` no session, `409` name taken / already drawn / full |
+| `GET /api/sessions/:code/result?token=...` | – | `200 { text }` or `404 NOT_FOUND` | Looks up archived gift for a closed session |
+| `GET /api/capabilities` | – | `200 { canHost: boolean }` | Whether this IP may create sessions |
+| `GET /api/decorations` | – | `200 { themes, banners }` | Available themes and banner names |
+| `GET /api/banners/:name` | – | `200` (image) or `404` | A banner image |
+| `GET /healthz` | – | `200 { ok: true, sessions: n }` | – |
 
 All errors return `{ error: "<code>", message: "<human text>" }` so the
 frontend can show something sensible.
@@ -168,29 +174,29 @@ token. If auth is invalid or missing within 5 s, the server closes the socket
 with code `4001`.
 
 Server → Host:
-- `participants_update { participants: [{ id, name, funFact, connected, isHost }], state }`
-  (sent on auth, join, remove, connect, and disconnect)
-- `draw_complete`
-- `draw_result { assignedName, assignedFunFact }`: only if the host
-  participates. It's sent on draw and on any later host auth. The client keeps
-  it hidden behind "Reveal my match".
-
-The host uses **one token** (the host token). If the host participates,
-that token also identifies their participant record, so there's no second
-token to manage.
-- `error { error, message }`
+- `welcome { role, code, state, participantId, name, event }`
+- `participants_update { state, expected, participants: [{ id, name, funFact, isHost, connected, claimed }] }`
+- `board { state, expected, boxes: [{ id, opened, text }] }`
+- `match { assignedName, assignedFunFact }`: only if the host participates
 
 Server → Participant:
-- `welcome { role, state, participantId, name }` (sent first on every auth; see plan-impl.md §8.2)
-- `draw_result { assignedName, assignedFunFact }` (sent on draw, **and** on
-  any later auth, so refresh/reconnect re-serves the same result)
+- `welcome { role, code, state, participantId, name, event }`
+- `board { state, expected, boxes: [{ id, opened, text }] }`
+- `match { assignedName, assignedFunFact }` (sent on draw, and on any later auth)
+- `own_gift { claimed, text }` (after delivery)
 - `removed` (host removed them; client clears its token)
 
-Server → All in session:
-- `session_closed` (followed by socket close)
+Server → All:
+- `session_closed { reason }` (followed by socket close)
+- `error { re, error, message }`
 
-Client → Server (host token required, otherwise `error { error: "forbidden" }`):
+Client → Server (host token required, otherwise `error { error: "FORBIDDEN" }`):
 - `start_draw`: rejected unless state is "waiting" and there are at least 3 participants
+- `write_gift { text }`: participant writes their gift for their match
+- `open_presents`: host moves from drawn to opened (all gifts must be in)
+- `unwrap_gift { id }`: host unwraps one gift
+- `deliver`: host moves from opened to delivered (all gifts must be unwrapped)
+- `claim_gift`: participant opens their own gift after delivery
 - `remove_participant { id }`: only while state is "waiting"
 - `close_session`
 
@@ -263,8 +269,7 @@ No exclusion-list feature in v1.
 - A second draw is rejected, and the assignments stay unchanged.
 - Removing a participant before the draw works. Removing after the draw is rejected.
 - Close deletes the session, and later lookups give "not found".
-- TTL: with `mock.timers`, advancing 119 min keeps the session, and advancing
-  to 120 min deletes it, even after a draw.
+- Sessions never expire: they are only deleted when the host closes them.
 - Participant and session limits are enforced.
 - Host participates by default: creating with `participate: true` adds the
   host as a participant, `isHost: true`.
@@ -304,7 +309,7 @@ helper opens an authenticated WS and collects the messages it receives.
   during the draw receives their result when they connect later.
 - **Host reconnect:** a new socket with the host token gets the current
   participant list and can still draw. After the draw, a reconnecting
-  participating host gets the same `draw_result` again.
+  participating host gets the same match again.
 - **Two tabs:** the same participant on two sockets shows as one person,
   stays `connected` while one tab is still open, and both tabs get the result.
 - `close_session` → every socket receives `session_closed` and is closed, and
@@ -356,10 +361,9 @@ Playwright is a hassle; the integration tests cover the logic.
 - Unwanted or duplicate join → the host removes it before the draw.
 - Session code collision → regenerated.
 - Host participates (default) → in the draw, counts toward the minimum, can't
-  be removed, and their result is hidden until they click "Reveal my match".
+  be removed, and their match is hidden until they click "Reveal my match".
 - Host ticks "I do NOT participate" → organizer only, never assigned.
-- Container restart → session lost (accepted). Clients see "session not
-  found" and are sent back to the landing page.
+- Container restart → sessions are restored from SQLite. Clients reconnect.
 
 ## Implementation order
 1. `draw.js` + its tests.
@@ -371,5 +375,5 @@ Playwright is a hassle; the integration tests cover the logic.
 7. Dockerfile/compose, then the pre-event checklist on the real server.
 
 ## Out of scope (v1)
-Wishlists, exclusion rules, email notifications, persistent history,
-authentication beyond tokens, persistence across container restarts.
+Wishlists, exclusion rules, email notifications, authentication beyond tokens,
+image gifts (planned but not implemented).

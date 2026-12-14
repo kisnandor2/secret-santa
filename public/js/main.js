@@ -3,6 +3,7 @@ import * as api from './api.js';
 import * as identity from './identity.js';
 import { connect } from './socket.js';
 import * as views from './views.js';
+import { preparePhoto } from './photo.js';
 import { createGiftDialog, prepareDelivery } from './presents.js';
 
 const app = document.getElementById('app');
@@ -38,8 +39,8 @@ const s = {
   expected: 0,             // host only: gifts still missing
   boxes: [],               // host only: the board
   match: null,             // own match { assignedName, assignedFunFact }
-  sentGift: null,          // the gift text this person wrote, as the server holds it
-  ownGift: null,           // after delivery: { claimed, text }
+  sentGift: null,          // the gift this person wrote, as the server holds it: { id, text, image }
+  ownGift: null,           // after delivery: { claimed, id, text, image }
   draft: null,             // gift text typed but not saved; null when the textarea shows what was saved
   pending: null,           // the message type sent and not answered yet
   matchOpened: false,      // local: the match box was tapped open
@@ -49,7 +50,40 @@ const s = {
   connected: false,
   ended: null,             // message string when in the ended view
   endedResult: null,       // archived result shown alongside `ended`, if one was found
+  endedFrom: null,         // { code, token } the archived result belongs to, for its photos
 };
+
+// photos fetched with the token, by photo id (or 'archive:received' / 'archive:sent'): promise and, once loaded, URL
+const photos = new Map();
+const photoUrls = new Map();
+
+function photoPromise(gift) {
+  if (!gift?.image) return null;
+  if (!photos.has(gift.image)) {
+    const archive = gift.image.startsWith('archive:') ? gift.image.slice('archive:'.length) : null;
+    const { code, token } = archive ? s.endedFrom : { code: s.code, token: s.id.token };
+    const loading = api.fetchPhoto(code, token, archive ? { archive } : { giftId: gift.id });
+    photos.set(gift.image, loading);
+    loading.then((url) => {
+      if (photos.get(gift.image) !== loading || !url) return; // forgotten meanwhile, or not fetched
+      photoUrls.set(gift.image, url);
+      render();
+    });
+  }
+  return photos.get(gift.image);
+}
+
+// for views: the URL once loaded, undefined until then (asking starts the load)
+function photoUrl(gift) {
+  photoPromise(gift);
+  return photoUrls.get(gift.image);
+}
+
+function forgetPhotos() {
+  for (const url of photoUrls.values()) URL.revokeObjectURL(url);
+  photos.clear();
+  photoUrls.clear();
+}
 const seenIds = new Set();
 const confirmer = views.createConfirm();
 const deadlineAsk = views.createDeadlineDialog();
@@ -78,9 +112,10 @@ function resetSessionState() {
     stage: 'waiting', deadline: null, participants: [], expected: 0, boxes: [],
     match: null, sentGift: null, ownGift: null, draft: null, pending: null,
     matchOpened: false, animateMatch: false, giftArriving: false, revealedByHost: false,
-    connected: false, endedResult: null,
+    connected: false, endedResult: null, endedFrom: null,
   });
   seenIds.clear();
+  forgetPhotos();
   giftDialog.close();
   setStatus('connected');
   statusEl.hidden = true;
@@ -130,6 +165,7 @@ function onTerminal(code) {
       try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
       s.ended = msg;
       s.endedResult = result;
+      s.endedFrom = { code: ident.code, token: ident.token };
       render();
     });
     return;
@@ -175,7 +211,7 @@ function onMessage(msg) {
       const unwrapped = msg.boxes.find((b) => b.opened && before.get(b.id) === false);
       s.boxes = msg.boxes;
       s.expected = msg.expected;
-      if (unwrapped) giftDialog.show(unwrapped.text, { unwrap: true, heading: 'Unwrapped!' });
+      if (unwrapped) giftDialog.show(unwrapped.text ?? '', { unwrap: true, heading: 'Unwrapped!', photo: photoPromise(unwrapped) });
       break;
     }
     case 'match':
@@ -186,14 +222,17 @@ function onMessage(msg) {
         s.pending = null;
         s.draft = null;
         toast(deadlinePassed() ? 'Saved. Fashionably late, but saved.' : 'Gift saved.');
+      } else if (s.pending === 'photo') {
+        s.pending = null;
+        toast(msg.image ? 'Photo saved.' : 'Photo removed.');
       }
-      s.sentGift = msg.text;
+      s.sentGift = { id: msg.id, text: msg.text, image: msg.image };
       break;
     case 'own_gift': {
       const justOpened = s.ownGift?.claimed === false && msg.claimed;
-      s.ownGift = { claimed: msg.claimed, text: msg.text };
+      s.ownGift = { claimed: msg.claimed, id: msg.id, text: msg.text, image: msg.image };
       settle('claim_gift');
-      if (justOpened) giftDialog.show(msg.text ?? '', { unwrap: true });
+      if (justOpened) giftDialog.show(msg.text ?? '', { unwrap: true, photo: photoPromise(s.ownGift) });
       break;
     }
     case 'removed':
@@ -213,7 +252,7 @@ function onMessage(msg) {
       try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
       render();
       (tookPart ? api.getArchivedResult(code, token) : Promise.resolve(null)).then((result) => {
-        if (result) s.endedResult = result;
+        if (result) { s.endedResult = result; s.endedFrom = { code, token }; }
         else identity.clear(); // nothing to look up later; forget this identity
         render();
       });
@@ -344,7 +383,34 @@ async function onEnd() {
 
 const onRemove = (id) => send({ type: 'remove_participant', id });
 const onUnwrap = (id) => send({ type: 'unwrap_gift', id });
-const onRead = (text) => giftDialog.show(text);
+const onRead = (gift) => giftDialog.show(gift.text ?? '', { photo: photoPromise(gift) });
+
+// shrink and re-encode first, then upload; the server's sent_gift answer settles it
+async function onPhoto(file) {
+  if (s.pending) return;
+  s.pending = 'photo';
+  render();
+  try {
+    await api.uploadGiftImage(s.code, s.id.token, await preparePhoto(file));
+  } catch (e) {
+    settle('photo');
+    toast(e.message);
+    render();
+  }
+}
+
+async function onRemovePhoto() {
+  if (s.pending) return;
+  s.pending = 'photo';
+  render();
+  try {
+    await api.removeGiftImage(s.code, s.id.token);
+  } catch (e) {
+    settle('photo');
+    toast(e.message);
+    render();
+  }
+}
 
 function onSave(text) {
   s.draft = text;
@@ -358,6 +424,8 @@ function onClaim() {
 function backToStart() {
   s.ended = null;
   s.endedResult = null;
+  s.endedFrom = null;
+  forgetPhotos();
   s.matchOpened = false;
   s.screen = 'landing';
   s.joinCode = '';
@@ -384,6 +452,9 @@ function myPart() {
     pending: s.pending,
     onDraft: (text) => { s.draft = text; },
     onSave,
+    photoUrl,
+    onPhoto,
+    onRemovePhoto,
     ownGift: s.ownGift,
     arriving: s.giftArriving,
     onClaim,
@@ -395,7 +466,7 @@ function currentView() {
     return s.endedResult
       ? views.renderArchivedResult({
         message: s.ended, result: s.endedResult, boxOpened: s.matchOpened,
-        onOpened: () => { s.matchOpened = true; }, onRead, onBack: backToStart,
+        onOpened: () => { s.matchOpened = true; }, onRead, photoUrl, onBack: backToStart,
       })
       : views.renderEnded({ message: s.ended, onBack: backToStart });
   }
@@ -456,6 +527,7 @@ function currentView() {
       if (result) {
         s.ended = 'The draw is done! Here\'s your match.';
         s.endedResult = result;
+        s.endedFrom = { code: r.code, token: r.token };
         render();
         return;
       }

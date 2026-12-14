@@ -68,3 +68,44 @@ export async function getDecorations() {
     return null;
   }
 }
+
+const sessionPath = (code) => `/api/sessions/${encodeURIComponent(String(code).trim())}`;
+
+// photo calls carry the token in a header, never in the URL
+async function photoRequest(method, path, token, body = undefined) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: { 'X-Santa-Token': token, ...(body ? { 'Content-Type': body.type } : {}) },
+      body,
+    });
+  } catch {
+    throw new Error("Can't reach the server. Check your connection and try again.");
+  }
+  if (!res.ok) {
+    let data = null;
+    try { data = await res.json(); } catch { /* non-JSON body */ }
+    throw new Error(data?.message || `Something went wrong (${res.status}).`);
+  }
+  return res;
+}
+
+export const uploadGiftImage = (code, token, blob) => photoRequest('PUT', `${sessionPath(code)}/gift-image`, token, blob);
+export const removeGiftImage = (code, token) => photoRequest('DELETE', `${sessionPath(code)}/gift-image`, token);
+
+/**
+ * A photo as an object URL for an <img>, from a live gift (`giftId`) or from the archive (`archive`:
+ * 'received' | 'sent'). Resolves null when it can't be fetched, so a missing photo never breaks a page.
+ */
+export async function fetchPhoto(code, token, { giftId = null, archive = null }) {
+  const path = archive
+    ? `${sessionPath(code)}/result/image?which=${archive === 'sent' ? 'sent' : 'received'}`
+    : `${sessionPath(code)}/gifts/${encodeURIComponent(giftId)}/image`;
+  try {
+    const res = await photoRequest('GET', path, token);
+    return URL.createObjectURL(await res.blob());
+  } catch {
+    return null;
+  }
+}

@@ -50,9 +50,12 @@ const STAGES = ['waiting', 'drawn', 'opened', 'delivered'];
 const toStage = (store, r, stage) => {
   const steps = {
     drawn: () => store.draw(r.c, r.hostToken, DEADLINE),
+    // fills in only the gifts still missing, so a test's own gift (a photo-only one, say) survives
     opened: () => {
-      for (const g of r.guests) store.writeGift(r.c, g.token, `gift from ${g.name}`);
-      if (r.hostPid) store.writeGift(r.c, r.hostToken, 'gift from host');
+      for (const g of r.guests) {
+        if (!store.sentGift(r.c, g.participantId)) store.writeGift(r.c, g.token, `gift from ${g.name}`);
+      }
+      if (r.hostPid && !store.sentGift(r.c, r.hostPid)) store.writeGift(r.c, r.hostToken, 'gift from host');
       store.openPresents(r.c, r.hostToken);
     },
     delivered: () => {
@@ -364,31 +367,35 @@ describe('store', () => {
   });
 
   describe('writeGift', () => {
-    it('a participant writes their gift text and emits gift_written', () => {
+    it('a participant writes their gift text and emits gift_written with image: false', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       store.draw(r.c, r.hostToken, DEADLINE);
       events.length = 0;
       store.writeGift(r.c, r.guests[0].token, 'a coffee mug');
-      assert.deepEqual(events, [{ type: 'gift_written', code: r.c, participantId: r.guests[0].participantId }]);
+      assert.deepEqual(events, [{ type: 'gift_written', code: r.c, participantId: r.guests[0].participantId, image: false }]);
       const exported = store.exportSession(r.c);
       const bobGift = exported.gifts.find((g) => g.giverId === r.guests[0].participantId);
       assert.equal(bobGift.text, 'a coffee mug');
+      assert.equal(bobGift.image, null);
       assert.equal(bobGift.opened, false);
     });
 
-    it('rewriting a gift updates the text but keeps the same id', () => {
+    it('rewriting a gift updates the text but keeps the same id and image', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       store.draw(r.c, r.hostToken, DEADLINE);
       store.writeGift(r.c, r.guests[0].token, 'first');
       const exported = store.exportSession(r.c);
-      const id1 = exported.gifts.find((g) => g.giverId === r.guests[0].participantId).id;
+      const gift1 = exported.gifts.find((g) => g.giverId === r.guests[0].participantId);
+      const id1 = gift1.id;
       store.writeGift(r.c, r.guests[0].token, 'second');
       const exported2 = store.exportSession(r.c);
-      const id2 = exported2.gifts.find((g) => g.giverId === r.guests[0].participantId).id;
+      const gift2 = exported2.gifts.find((g) => g.giverId === r.guests[0].participantId);
+      const id2 = gift2.id;
       assert.equal(id1, id2);
-      assert.equal(exported2.gifts.find((g) => g.giverId === r.guests[0].participantId).text, 'second');
+      assert.equal(gift2.text, 'second');
+      assert.equal(gift2.image, null);
     });
 
     it('errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE', () => {
@@ -403,6 +410,300 @@ describe('store', () => {
       throwsCode(() => store.writeGift(r.c, r.guests[0].token, 'gift'), 'WRONG_STAGE');
       toStage(store, r, 'delivered');
       throwsCode(() => store.writeGift(r.c, r.guests[0].token, 'gift'), 'WRONG_STAGE');
+    });
+
+    it('writeGift(null) with an existing photo keeps the photo and clears the text', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.writeGift(r.c, r.guests[0].token, 'original text');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('fake-photo') });
+      const before = store.sentGift(r.c, r.guests[0].participantId);
+      assert.equal(before.text, 'original text');
+      assert.ok(before.image);
+      store.writeGift(r.c, r.guests[0].token, null);
+      const after = store.sentGift(r.c, r.guests[0].participantId);
+      assert.equal(after.text, null);
+      assert.equal(after.image, before.image);
+      assert.equal(after.id, before.id);
+    });
+
+    it('writeGift(null) without a photo is GIFT_EMPTY', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.writeGift(r.c, r.guests[0].token, 'some text');
+      throwsCode(() => store.writeGift(r.c, r.guests[0].token, null), 'GIFT_EMPTY');
+      const sent = store.sentGift(r.c, r.guests[0].participantId);
+      assert.equal(sent.text, 'some text');
+    });
+  });
+
+  describe('setGiftImage', () => {
+    it('sets a photo and emits gift_written with image: true', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      events.length = 0;
+      const bytes = Buffer.from('fake-png-data');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes });
+      assert.deepEqual(events, [{ type: 'gift_written', code: r.c, participantId: r.guests[0].participantId, image: true }]);
+      const sent = store.sentGift(r.c, r.guests[0].participantId);
+      assert.ok(sent.id);
+      assert.equal(sent.text, null);
+      assert.ok(sent.image);
+      const exported = store.exportSession(r.c);
+      const gift = exported.gifts.find((g) => g.giverId === r.guests[0].participantId);
+      assert.ok(gift.image);
+      assert.equal(gift.image.id, sent.image);
+      assert.equal(gift.image.type, 'image/png');
+      assert.deepEqual(gift.image.bytes, bytes);
+    });
+
+    it('replacing a photo changes the image id but keeps the gift id', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('first') });
+      const after1 = store.sentGift(r.c, r.guests[0].participantId);
+      const giftId1 = after1.id;
+      const imageId1 = after1.image;
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/jpeg', bytes: Buffer.from('second') });
+      const after2 = store.sentGift(r.c, r.guests[0].participantId);
+      assert.equal(after2.id, giftId1);
+      assert.notEqual(after2.image, imageId1);
+    });
+
+    it('setGiftImage(null) removes a photo from a gift with text', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.writeGift(r.c, r.guests[0].token, 'gift text');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('photo') });
+      const before = store.sentGift(r.c, r.guests[0].participantId);
+      assert.ok(before.image);
+      store.setGiftImage(r.c, r.guests[0].token, null);
+      const after = store.sentGift(r.c, r.guests[0].participantId);
+      assert.equal(after.text, 'gift text');
+      assert.equal(after.image, null);
+      assert.equal(after.id, before.id);
+    });
+
+    it('setGiftImage(null) on a photo-only gift is GIFT_EMPTY and the photo stays', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('photo') });
+      const before = store.sentGift(r.c, r.guests[0].participantId);
+      assert.ok(before.image);
+      throwsCode(() => store.setGiftImage(r.c, r.guests[0].token, null), 'GIFT_EMPTY');
+      const after = store.sentGift(r.c, r.guests[0].participantId);
+      assert.deepEqual(after, before);
+    });
+
+    it('errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE', () => {
+      const store = make();
+      throwsCode(() => store.setGiftImage('NOPE-123', 'x', { type: 'image/png', bytes: Buffer.from('x') }), 'NOT_FOUND');
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      throwsCode(() => store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('x') }), 'WRONG_STAGE');
+      toStage(store, r, 'drawn');
+      throwsCode(() => store.setGiftImage(r.c, 'garbage', { type: 'image/png', bytes: Buffer.from('x') }), 'FORBIDDEN');
+      toStage(store, r, 'opened');
+      throwsCode(() => store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('x') }), 'WRONG_STAGE');
+    });
+  });
+
+  describe('giftImage', () => {
+    it('the giver can retrieve their own photo in any stage', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      const bytes = Buffer.from('fake-jpeg');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/jpeg', bytes });
+      const sent = store.sentGift(r.c, r.guests[0].participantId);
+      const retrieved1 = store.giftImage(r.c, r.guests[0].token, sent.id);
+      assert.equal(retrieved1.type, 'image/jpeg');
+      assert.deepEqual(retrieved1.bytes, bytes);
+      toStage(store, r, 'opened');
+      const retrieved2 = store.giftImage(r.c, r.guests[0].token, sent.id);
+      assert.deepEqual(retrieved2, retrieved1);
+      toStage(store, r, 'delivered');
+      const retrieved3 = store.giftImage(r.c, r.guests[0].token, sent.id);
+      assert.deepEqual(retrieved3, retrieved1);
+    });
+
+    it('the host (non-participating) can retrieve a photo once unwrapped', () => {
+      const store = make();
+      const r = room(store, { participate: false, names: ['Bob', 'Cy', 'Di'] });
+      toStage(store, r, 'drawn');
+      const bytes = Buffer.from('host-photo');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes });
+      const giftId = store.sentGift(r.c, r.guests[0].participantId).id;
+      throwsCode(() => store.giftImage(r.c, r.hostToken, giftId), 'FORBIDDEN');
+      toStage(store, r, 'opened');
+      throwsCode(() => store.giftImage(r.c, r.hostToken, giftId), 'FORBIDDEN');
+      store.unwrapGift(r.c, r.hostToken, giftId);
+      const retrieved = store.giftImage(r.c, r.hostToken, giftId);
+      assert.equal(retrieved.type, 'image/png');
+      assert.deepEqual(retrieved.bytes, bytes);
+    });
+
+    it('the host (participating) can retrieve a photo once unwrapped', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      const bytes = Buffer.from('participating-host-photo');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes });
+      const giftId = store.sentGift(r.c, r.guests[0].participantId).id;
+      throwsCode(() => store.giftImage(r.c, r.hostToken, giftId), 'FORBIDDEN');
+      toStage(store, r, 'opened');
+      store.unwrapGift(r.c, r.hostToken, giftId);
+      const retrieved = store.giftImage(r.c, r.hostToken, giftId);
+      assert.deepEqual(retrieved.bytes, bytes);
+    });
+
+    it('the receiver can retrieve their gift photo only after claiming in delivered', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      const bobBytes = Buffer.from('for-cy');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: bobBytes });
+      const bobGiftId = store.sentGift(r.c, r.guests[0].participantId).id;
+      const cyId = store.exportSession(r.c).participants.find((p) => p.id === r.guests[0].participantId).assignedTo;
+      const cyToken = tokenOf(store, r.c, cyId);
+      throwsCode(() => store.giftImage(r.c, cyToken, bobGiftId), 'FORBIDDEN');
+      toStage(store, r, 'opened');
+      throwsCode(() => store.giftImage(r.c, cyToken, bobGiftId), 'FORBIDDEN');
+      toStage(store, r, 'delivered');
+      throwsCode(() => store.giftImage(r.c, cyToken, bobGiftId), 'FORBIDDEN');
+      store.claimGift(r.c, cyToken);
+      const retrieved = store.giftImage(r.c, cyToken, bobGiftId);
+      assert.deepEqual(retrieved.bytes, bobBytes);
+    });
+
+    it('an unrelated participant cannot retrieve a photo', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy', 'Di'] });
+      toStage(store, r, 'drawn');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('bob-photo') });
+      const bobGiftId = store.sentGift(r.c, r.guests[0].participantId).id;
+      const diToken = r.guests[2].token;
+      throwsCode(() => store.giftImage(r.c, diToken, bobGiftId), 'FORBIDDEN');
+      toStage(store, r, 'delivered');
+      throwsCode(() => store.giftImage(r.c, diToken, bobGiftId), 'FORBIDDEN');
+    });
+
+    it('NOT_FOUND when the gift has no photo', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.writeGift(r.c, r.guests[0].token, 'text only');
+      const giftId = store.sentGift(r.c, r.guests[0].participantId).id;
+      assert.throws(() => store.giftImage(r.c, r.guests[0].token, giftId), { code: 'NOT_FOUND', message: 'No such photo.' });
+    });
+
+    it('UNKNOWN_GIFT takes precedence over NOT_FOUND (session) and permission checks', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('x') });
+      throwsCode(() => store.giftImage(r.c, r.guests[0].token, 'bogus-id'), 'UNKNOWN_GIFT');
+      throwsCode(() => store.giftImage(r.c, 'garbage-token', 'bogus-id'), 'UNKNOWN_GIFT');
+      throwsCode(() => store.giftImage('NOPE-123', r.guests[0].token, 'bogus-id'), 'NOT_FOUND');
+    });
+  });
+
+  describe('gifts with photos in openPresents and board', () => {
+    it('a photo-only gift counts toward "All in" for openPresents', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('bob-photo') });
+      store.writeGift(r.c, r.guests[1].token, 'cy text');
+      store.setGiftImage(r.c, r.hostToken, { type: 'image/jpeg', bytes: Buffer.from('host-photo') });
+      assert.equal(store.hostView(r.c).expected, 0);
+      store.openPresents(r.c, r.hostToken);
+      assert.equal(store.hostView(r.c).state, 'opened');
+    });
+
+    it('board shows photo ids once gifts are unwrapped', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('bob') });
+      store.writeGift(r.c, r.guests[1].token, 'cy text');
+      store.writeGift(r.c, r.hostToken, 'host text');
+      toStage(store, r, 'opened');
+      const board1 = store.board(r.c);
+      for (const box of board1) {
+        assert.equal(box.opened, false);
+        assert.equal(box.text, null);
+        assert.equal(box.image, null);
+      }
+      store.unwrapGift(r.c, r.hostToken, board1[0].id);
+      const board2 = store.board(r.c);
+      assert.equal(board2[0].opened, true);
+      if (board2[0].text) {
+        assert.equal(board2[0].image, null);
+      } else {
+        assert.ok(board2[0].image);
+      }
+    });
+  });
+
+  describe('photos in claimGift and ownGift', () => {
+    it('claimGift returns { text: null } for a photo-only gift', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('photo') });
+      const cyId = store.exportSession(r.c).participants.find((p) => p.id === r.guests[0].participantId).assignedTo;
+      const cyToken = tokenOf(store, r.c, cyId);
+      toStage(store, r, 'opened');
+      store.unwrapGift(r.c, r.hostToken, store.board(r.c)[0].id);
+      toStage(store, r, 'delivered');
+      const claimed = store.claimGift(r.c, cyToken);
+      assert.equal(claimed.text, null);
+    });
+
+    it('ownGift shows the photo id after claiming', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes: Buffer.from('photo') });
+      const cyId = store.exportSession(r.c).participants.find((p) => p.id === r.guests[0].participantId).assignedTo;
+      const cyToken = tokenOf(store, r.c, cyId);
+      toStage(store, r, 'delivered');
+      const before = store.ownGift(r.c, cyId);
+      assert.deepEqual(before, { claimed: false, id: null, text: null, image: null });
+      store.claimGift(r.c, cyToken);
+      const after = store.ownGift(r.c, cyId);
+      assert.equal(after.claimed, true);
+      assert.ok(after.id);
+      assert.equal(after.text, null);
+      assert.ok(after.image);
+    });
+  });
+
+  describe('photos in exportSession and restoreSessions', () => {
+    it('a photo round-trips through export and restore', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      const bytes = Buffer.from('round-trip-photo');
+      store.setGiftImage(r.c, r.guests[0].token, { type: 'image/png', bytes });
+      const exported = store.exportSession(r.c);
+      const gift = exported.gifts.find((g) => g.giverId === r.guests[0].participantId);
+      assert.ok(gift.image);
+      assert.equal(gift.image.type, 'image/png');
+      assert.deepEqual(gift.image.bytes, bytes);
+      const fresh = make();
+      fresh.restoreSessions([exported]);
+      const restored = fresh.exportSession(r.c);
+      const restoredGift = restored.gifts.find((g) => g.giverId === r.guests[0].participantId);
+      assert.deepEqual(restoredGift.image, gift.image);
+      const retrievedBytes = fresh.giftImage(r.c, r.guests[0].token, restoredGift.id);
+      assert.deepEqual(retrievedBytes.bytes, bytes);
     });
   });
 
@@ -530,7 +831,7 @@ describe('store', () => {
   });
 
   describe('claimGift', () => {
-    it('a participant claims their gift text, first claim emits gift_claimed', () => {
+    it('a participant claims their gift and returns { text }, first claim emits gift_claimed', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       toStage(store, r, 'delivered');
@@ -558,7 +859,7 @@ describe('store', () => {
   });
 
   describe('ownGift', () => {
-    it('null until delivered, then {claimed, text if claimed}', () => {
+    it('null until delivered, then {claimed, id, text, image if claimed}', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       assert.equal(store.ownGift(r.c, r.guests[0].participantId), null);
@@ -568,11 +869,13 @@ describe('store', () => {
       assert.equal(store.ownGift(r.c, r.guests[0].participantId), null);
       toStage(store, r, 'delivered');
       const before = store.ownGift(r.c, r.guests[0].participantId);
-      assert.deepEqual(before, { claimed: false, text: null });
+      assert.deepEqual(before, { claimed: false, id: null, text: null, image: null });
       store.claimGift(r.c, r.guests[0].token);
       const after = store.ownGift(r.c, r.guests[0].participantId);
       assert.equal(after.claimed, true);
+      assert.ok(after.id);
       assert.ok(typeof after.text === 'string');
+      assert.equal(after.image, null);
     });
 
     it('NOT_FOUND for unknown sessions', () => {
@@ -590,7 +893,7 @@ describe('store', () => {
       assert.deepEqual(store.board(r.c), []);
     });
 
-    it('during drawn: gifts sorted by id, text hidden', () => {
+    it('during drawn: gifts sorted by id, text and image hidden', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       store.draw(r.c, r.hostToken, DEADLINE);
@@ -603,12 +906,13 @@ describe('store', () => {
         assert.ok(box.id);
         assert.equal(box.opened, false);
         assert.equal(box.text, null);
+        assert.equal(box.image, null);
       }
       const ids = board.map((b) => b.id);
       assert.deepEqual(ids, [...ids].sort());
     });
 
-    it('during opened: gifts in boardOrder, text shown when opened', () => {
+    it('during opened: gifts in boardOrder, text and image shown when opened', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       toStage(store, r, 'opened');
@@ -619,13 +923,16 @@ describe('store', () => {
       for (const box of board1) {
         assert.equal(box.opened, false);
         assert.equal(box.text, null);
+        assert.equal(box.image, null);
       }
       store.unwrapGift(r.c, r.hostToken, board1[0].id);
       const board2 = store.board(r.c);
       assert.equal(board2[0].opened, true);
       assert.ok(typeof board2[0].text === 'string');
+      assert.equal(board2[0].image, null);
       assert.equal(board2[1].opened, false);
       assert.equal(board2[1].text, null);
+      assert.equal(board2[1].image, null);
     });
 
     it('NOT_FOUND for unknown sessions', () => {
@@ -765,7 +1072,9 @@ describe('store', () => {
       const r = room(store, { names: ['Bob', 'Cy'] });
       store.draw(r.c, r.hostToken, DEADLINE);
       store.writeGift(r.c, r.guests[0].token, 'fashionably late');
-      assert.equal(store.sentGift(r.c, r.guests[0].participantId), 'fashionably late');
+      const sent = store.sentGift(r.c, r.guests[0].participantId);
+      assert.equal(sent.text, 'fashionably late');
+      assert.equal(sent.image, null);
     });
 
     it('survives export and restore', () => {
@@ -781,7 +1090,7 @@ describe('store', () => {
   });
 
   describe('sentGift', () => {
-    it('null until written, then the latest text, in every later stage', () => {
+    it('null until written, then {id, text, image}, in every later stage', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       const bob = r.guests[0];
@@ -789,10 +1098,20 @@ describe('store', () => {
       toStage(store, r, 'drawn');
       assert.equal(store.sentGift(r.c, bob.participantId), null);
       store.writeGift(r.c, bob.token, 'first');
+      const afterFirst = store.sentGift(r.c, bob.participantId);
+      assert.ok(afterFirst.id);
+      assert.equal(afterFirst.text, 'first');
+      assert.equal(afterFirst.image, null);
+      const id1 = afterFirst.id;
       store.writeGift(r.c, bob.token, 'second');
-      assert.equal(store.sentGift(r.c, bob.participantId), 'second');
+      const afterSecond = store.sentGift(r.c, bob.participantId);
+      assert.equal(afterSecond.id, id1);
+      assert.equal(afterSecond.text, 'second');
+      assert.equal(afterSecond.image, null);
       toStage(store, r, 'delivered');
-      assert.equal(store.sentGift(r.c, bob.participantId), `gift from ${bob.name}`);
+      const final = store.sentGift(r.c, bob.participantId);
+      assert.equal(final.text, 'second');
+      assert.equal(final.image, null);
       assert.equal(store.sentGift(r.c, 'nobody'), null);
       throwsCode(() => store.sentGift('NOPE-123', bob.participantId), 'NOT_FOUND');
     });

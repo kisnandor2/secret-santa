@@ -305,6 +305,15 @@ result is `[{ name, path, size }]` sorted by name. `resolve(name)` returns
 
 ---
 
+### 5.5 `src/images.js`
+
+`parseImage(buffer)` → `{ type, bytes }` or `fail`. The type comes from the
+file's own signature (PNG, JPEG, WebP), never its name or the request's claim;
+at most 5 MB (`IMAGE_TOO_LARGE`), anything else `UNSUPPORTED_IMAGE`. The bytes
+come back without metadata: PNG text, time and EXIF chunks, JPEG APP1–APP13/APP15
+segments and comments (APP0 and APP14 stay), WebP EXIF and XMP chunks with their
+VP8X flags cleared. A damaged file is refused rather than passed through.
+
 ## 6. `src/store.js` — session state machine
 
 ### 6.1 Factory
@@ -466,13 +475,19 @@ and I/O-free (D5, D10):
 | `closed` | Archive the session, then delete its live rows |
 
 Uses `node:sqlite` (`DatabaseSync`, built into Node 24, no new dependency),
-with schema version 2 (`PRAGMA user_version`): `sessions`, `participants`,
-`gifts` (live), plus `sessions_archive`, `participants_archive`, `gifts_archive`
-(closed sessions, kept forever). Participant rows have a `seq` column to
-preserve join order; the board order is stored as JSON on the session row.
-Version 0 (the open-join build) and 1 (the invite-only build) have different
-layouts: a database with app tables and any other version is refused at
-startup, never migrated. The database folder is created if it is missing. Writes are synchronous and transactional (`BEGIN`/`COMMIT`/`ROLLBACK`),
+with schema version 4 (`PRAGMA user_version`): `sessions`, `participants`,
+`gifts`, `gift_images` (live), plus `sessions_archive`, `participants_archive`,
+`gifts_archive`, `gift_images_archive` (closed sessions, kept forever).
+Participant rows have a `seq` column to preserve join order; the board order is
+stored as JSON on the session row. A gift's `text` may be NULL (a photo-only
+gift). Photos live in their own table: gift rows are rewritten on every change,
+a photo row only on the `gift_written` event that changed it.
+
+Versions 2 (no deadline) and 3 (gift text required, no photos) are upgraded in
+place, in one transaction, by the steps in `UPGRADES`. Version 0 (the open-join
+build) and 1 (the invite-only build) have other layouts: a database with app
+tables and either of those versions is refused at startup, never migrated. The
+database folder is created if it is missing. Writes are synchronous and transactional (`BEGIN`/`COMMIT`/`ROLLBACK`),
 so a session's row is never left half-written. A write that fails *after*
 startup is logged (`persist_failed`) and the in-memory store is unaffected —
 persistence is a mirror, never a dependency of correctness while the process is up.
@@ -641,8 +656,14 @@ All frames are UTF-8 JSON objects with a string `type` field.
 | `GET`  | `/api/capabilities` | – | `200 { canHost: boolean }` |
 | `GET`  | `/api/decorations` | – | `200 { themes, banners }` |
 | `GET`  | `/api/banners/:name` | – | `200` (image) or `404` |
+| `PUT`  | `/api/sessions/:code/gift-image` | raw PNG/JPEG/WebP ≤ 5 MB, `X-Santa-Token` | `204`; `413 IMAGE_TOO_LARGE`, `415 UNSUPPORTED_IMAGE` |
+| `DELETE` | `/api/sessions/:code/gift-image` | `X-Santa-Token` | `204`; `400 GIFT_EMPTY` if nothing would be left |
+| `GET`  | `/api/sessions/:code/gifts/:giftId/image` | `X-Santa-Token` | the photo; giver always, host once unwrapped, receiver once opened, else `403` |
+| `GET`  | `/api/sessions/:code/result/image?which=received\|sent` | `X-Santa-Token` | an archived photo, or `404` |
 | `GET`  | `/healthz` | – | `200 { ok: true, sessions: n }` |
-| `GET`  | `/*` | – | Static files from `public/`. Unknown non-API paths serve `index.html`. |
+| `GET`  | `/`, `/index.html` | – | The page, `no-store`, its links pointing at `/a/<release>/…` (§9.1) |
+| `GET`  | `/a/<release>/*` | – | This release's files from `public/`, `immutable`, a year; another release: `404` |
+| `GET`  | `/*` | – | Unversioned files from `public/` (`no-store`); unknown non-API paths serve the page. |
 
 Every `/api/*` response sets `Cache-Control: no-store`. Unknown `/api/*` paths
 return `404 { error: "NOT_FOUND" }`.
@@ -799,6 +820,18 @@ it finds one (§11.4).
 
 ---
 
+### 8.8 Photo gifts (`public/js/photo.js`)
+
+- `preparePhoto(file)`: decodes the chosen file (with the camera's rotation),
+  shrinks it to at most 1600 px on its longer side and re-encodes it as JPEG.
+  The canvas leaves the camera's metadata behind; the server strips again (§5.5).
+- The writer offers "Add a photo" / "Replace photo" / "Remove photo". A photo is
+  uploaded as soon as it is chosen; the `sent_gift` frame confirms it. "Remove
+  photo" is disabled while the gift has no saved text, since a gift needs one or
+  the other.
+- Photos are fetched with the token in a header and shown from object URLs,
+  cached by photo id and released when the person leaves the session.
+
 ## 9. `src/http.js` — Express app
 
 ```js
@@ -869,6 +902,18 @@ api.get('/sessions/:code/result', (req, res) => {
 the socket address (`req.socket.remoteAddress`); there is no proxy header trust.
 
 ---
+
+### 9.1 Release-versioned assets (`src/assets.js`)
+
+A CDN or browser cache must never mix files of two releases: an old `main.js`
+talking to a new server sent messages the server no longer accepted.
+`loadAssets({ publicDir })` hashes every file under `public/` once at startup
+(12 hex characters of SHA-256 over names and contents) and rewrites the relative
+`src`/`href` in `index.html` to `/a/<hash>/…`. Imports between modules are
+relative, so they resolve under the same prefix: a page and every file it loads
+always come from one release. The page is `no-store`; the prefixed files are
+`public, max-age=31536000, immutable`; an unknown prefix is a plain `404`, so a
+page from a previous release fails visibly instead of loading newer files.
 
 ## 10. `src/app.js` and `server.js`
 

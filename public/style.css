@@ -193,24 +193,28 @@ input::placeholder { color: rgba(251, 243, 228, 0.4); }
 .reveal { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 8px 0; perspective: 800px; }
 .reveal-prompt { margin: 0; color: var(--muted); }
 .gift {
-  position: relative; width: 180px; height: 180px; padding: 0;
+  position: relative; width: 180px; height: 190px; padding: 0;
   background: none; border: none; cursor: pointer;
   animation: gift-wobble 2.4s ease-in-out infinite;
 }
 .gift-body, .gift-lid, .gift-ribbon { position: absolute; display: block; }
 .gift-body {
-  left: 10px; right: 10px; bottom: 0; height: 110px;
-  background: var(--red); border-radius: 6px;
+  left: 10px; right: 10px; bottom: 0; height: 110px; border-radius: 8px;
+  background: var(--gift-pattern), linear-gradient(135deg, var(--gift-1), var(--gift-2));
+  box-shadow: 0 8px 16px rgba(0, 0, 0, 0.35);
 }
 .gift-lid {
-  left: 0; right: 0; top: 36px; height: 40px; z-index: 2;
-  background: #d94a3a; border-radius: 6px;
+  left: 0; right: 0; top: 46px; height: 38px; z-index: 2; border-radius: 8px;
+  background: var(--gift-pattern), linear-gradient(135deg, var(--lid-1), var(--lid-2));
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.3);
   transform-origin: left bottom;
   transition: transform 0.7s cubic-bezier(0.3, 1.4, 0.5, 1), opacity 0.7s ease;
 }
+.gift-lid::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 24px; margin-left: -12px; background: var(--ribbon); }
+.gift-lid .bow { position: absolute; left: 50%; top: -48px; width: 120px; height: 72px; transform: translateX(-50%); overflow: visible; }
 .gift-ribbon {
-  left: 50%; top: 36px; bottom: 0; width: 28px; margin-left: -14px; z-index: 3;
-  background: var(--gold);
+  left: 50%; top: 84px; bottom: 0; width: 24px; margin-left: -12px; z-index: 3;
+  background: linear-gradient(90deg, var(--ribbon-shade), var(--ribbon) 30%, var(--ribbon) 70%, var(--ribbon-shade));
   transition: opacity 0.4s ease;
 }
 .reveal.is-open .gift { animation: none; }
@@ -270,37 +274,41 @@ input[type="datetime-local"] {
 }
 .board-slot { display: flex; justify-content: center; }
 
-/* A gift box: body, lid with bow; opened keeps the box and tips the lid */
+/* A gift box: body, lid with bow on its top edge; opened keeps the box and tips the lid, bow and all */
 .present {
-  position: relative; display: block; width: 96px; height: 100px; padding: 0;
+  position: relative; display: block; width: 104px; height: 112px; padding: 0;
   background: none; border: none; color: inherit;
 }
 button.present { cursor: pointer; }
 button.present:disabled { cursor: progress; opacity: 0.7; }
-button.present:hover:not(:disabled) .box { filter: brightness(1.12); }
+button.present:hover:not(:disabled) .box { filter: brightness(1.1); }
 .present .box {
-  position: absolute; left: 6px; right: 6px; bottom: 0; height: 64px; border-radius: 7px;
-  background: linear-gradient(135deg, #c42140, #8a1428); box-shadow: 0 6px 12px rgba(0, 0, 0, 0.35);
+  position: absolute; left: 7px; right: 7px; bottom: 0; height: 70px; border-radius: 8px;
+  background: var(--gift-pattern), linear-gradient(135deg, var(--gift-1), var(--gift-2));
+  box-shadow: 0 6px 12px rgba(0, 0, 0, 0.35);
 }
 .present .box::before, .present .lid::before {
-  content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 9px; margin-left: -4.5px; background: var(--gold);
+  content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 11px; margin-left: -5.5px;
+  background: linear-gradient(90deg, var(--ribbon-shade), var(--ribbon) 30%, var(--ribbon) 70%, var(--ribbon-shade));
 }
 .present .lid {
-  position: absolute; left: 2px; right: 2px; top: 22px; height: 17px; border-radius: 5px;
-  background: linear-gradient(135deg, #d62f50, #9b1830); box-shadow: 0 3px 6px rgba(0, 0, 0, 0.3);
+  position: absolute; left: 2px; right: 2px; top: 26px; height: 19px; border-radius: 6px;
+  background: var(--gift-pattern), linear-gradient(135deg, var(--lid-1), var(--lid-2));
+  box-shadow: 0 3px 6px rgba(0, 0, 0, 0.3);
   transform-origin: left center; transition: transform 0.7s cubic-bezier(0.3, 0.7, 0.2, 1);
 }
-.present .bow { position: absolute; left: 50%; top: -14px; width: 40px; height: 26px; transform: translateX(-50%); overflow: visible; }
-.bow-loops { fill: var(--gold); }
-.bow-tails { stroke: var(--gold); stroke-width: 3; stroke-linecap: round; fill: none; }
-.bow-knot { fill: var(--gold-dark); }
-.present.opened .box { background: linear-gradient(180deg, #4a0c18, #1d0307); }
-.present.opened .lid { transform: translate(-4px, -10px) rotate(-12deg); }
-.present.big { width: 180px; height: 170px; }
-.present.big .box { left: 0; right: 0; height: 112px; border-radius: 10px; }
-.present.big .box::before, .present.big .lid::before { width: 16px; margin-left: -8px; }
-.present.big .lid { left: -6px; right: -6px; top: 40px; height: 28px; border-radius: 8px; }
-.present.big .bow { top: -22px; width: 64px; height: 42px; }
+.present .bow { position: absolute; left: 50%; top: -27px; width: 74px; height: 44px; transform: translateX(-50%); overflow: visible; }
+.bow-loop { fill: var(--bow); }
+.bow-shade { fill: var(--bow-shade); }
+.bow-tail { fill: var(--bow-shade); }
+.bow-knot { fill: var(--bow-knot); }
+.present.opened .box { background: linear-gradient(180deg, var(--inside-1), var(--inside-2)); }
+.present.opened .lid { transform: translate(-4px, -12px) rotate(-12deg); }
+.present.big { width: 190px; height: 190px; }
+.present.big .box { left: 0; right: 0; height: 118px; border-radius: 10px; }
+.present.big .box::before, .present.big .lid::before { width: 20px; margin-left: -10px; }
+.present.big .lid { left: -6px; right: -6px; top: 46px; height: 30px; border-radius: 8px; }
+.present.big .bow { top: -46px; width: 124px; height: 74px; }
 .own-gift { align-items: center; }
 .own-gift.arrive .present { animation: arrive 0.9s cubic-bezier(0.2, 0.9, 0.3, 1.2) both; }
 @keyframes arrive { from { opacity: 0; transform: translateY(-120px) scale(0.4) rotate(-12deg); } to { opacity: 1; transform: none; } }
@@ -326,23 +334,61 @@ button.present:hover:not(:disabled) .box { filter: brightness(1.12); }
 .paper {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   padding: 28px 26px; border-radius: 14px; background: var(--paper); color: var(--ink);
-  font: italic 1.4rem/1.6 Georgia, "Times New Roman", serif; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: italic 1.4rem/1.6 Georgia, "Times New Roman", serif; overflow-wrap: anywhere;
   animation: unfold 0.6s cubic-bezier(0.2, 0.9, 0.3, 1.05);
 }
 .paper.small { flex: none; max-height: 40vh; padding: 16px 18px; font-size: 1.05rem; animation: none; }
+.paper .gift-photo { display: block; max-width: 100%; max-height: 60vh; margin: 0 auto 18px; border-radius: 10px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25); }
+.paper.small .gift-photo { max-height: 260px; }
+.paper-text { white-space: pre-wrap; }
+.photo-part { align-items: flex-start; }
+.thumb { display: block; max-width: 100%; max-height: 220px; border-radius: 10px; border: 2px solid rgba(255, 244, 224, 0.25); }
 @keyframes unfold { from { opacity: 0; transform: scale(0.94); } to { opacity: 1; transform: none; } }
 body:has(dialog[open]) { overflow: hidden; }
 
-/* Themes: the event's colours replace the defaults */
+/* Themes: the event's colours replace the defaults, the gift boxes' paper and bows included */
+:root {
+  --gift-1: #c42140; --gift-2: #8a1428; --lid-1: #d62f50; --lid-2: #9b1830; --gift-pattern: linear-gradient(transparent, transparent);
+  --ribbon: #f2c14e; --ribbon-shade: #b8862a; --bow: #f6cd5a; --bow-shade: #c9952f; --bow-knot: #a8771f;
+  --inside-1: #4a0c18; --inside-2: #1d0307;
+}
 [data-theme="frost"] {
   --bg-1: #0f2238; --bg-2: #24476b; --gold: #bfe3ff; --gold-dark: #6fa8d6; --red: #2a7ab8; --focus: #e2f3ff;
+  --gift-1: #f4faff; --gift-2: #b9d8f2; --lid-1: #ffffff; --lid-2: #cde4f8;
+  --gift-pattern: radial-gradient(circle at 25% 30%, rgba(42, 109, 176, 0.18) 0 2px, transparent 3px) 0 0 / 18px 18px;
+  --ribbon: #2f73b8; --ribbon-shade: #1d4f85; --bow: #3d86cf; --bow-shade: #1f5a96; --bow-knot: #174a7c;
+  --inside-1: #6b94bd; --inside-2: #2f5378;
 }
 [data-theme="cabin"] {
-  --bg-1: #2a1c12; --bg-2: #3e2a1e; --gold: #e9b872; --gold-dark: #a8763a; --green: #6aa874;
+  --bg-1: #2a1c12; --bg-2: #3e2a1e; --gold: #f0c27b; --gold-dark: #a8763a; --green: #6aa874;
+  --gift-1: #c49464; --gift-2: #8f6339; --lid-1: #d2a372; --lid-2: #9d6f42;
+  --gift-pattern:
+    repeating-linear-gradient(0deg, rgba(150, 24, 30, 0.32) 0 5px, transparent 5px 16px),
+    repeating-linear-gradient(90deg, rgba(150, 24, 30, 0.32) 0 5px, transparent 5px 16px);
+  --ribbon: #eadbb8; --ribbon-shade: #b8a27a; --bow: #b3282e; --bow-shade: #74161b; --bow-knot: #5c1014;
+  --inside-1: #5a3d22; --inside-2: #2e1e10;
 }
 [data-theme="minimal"] {
   --bg-1: #1b1b1b; --bg-2: #2c2c2c; --gold: #f2f2f2; --gold-dark: #9a9a9a; --red: #8a8a8a;
+  --gift-1: #f7f7f7; --gift-2: #d6d6d6; --lid-1: #ffffff; --lid-2: #e4e4e4;
+  --ribbon: #1f1f1f; --ribbon-shade: #000000; --bow: #2a2a2a; --bow-shade: #050505; --bow-knot: #4a4a4a;
+  --inside-1: #b9b9b9; --inside-2: #858585;
 }
+
+/* Backdrops: the cabin gets wooden planks and the glow of a fire; minimal drops the snow */
+[data-theme="cabin"] body {
+  background:
+    radial-gradient(ellipse 90% 45% at 50% 108%, rgba(255, 140, 50, 0.38), transparent 70%),
+    radial-gradient(ellipse 60% 30% at 50% 100%, rgba(255, 200, 120, 0.22), transparent 70%),
+    repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.32) 0 3px, transparent 3px 150px),
+    repeating-linear-gradient(90deg, rgba(255, 220, 170, 0.035) 0 1px, transparent 1px 9px),
+    repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.12) 0 2px, transparent 2px 420px),
+    linear-gradient(90deg, #3b2617, #4a301d 20%, #3a2516 40%, #4b311e 60%, #392415 80%, #3c2717),
+    linear-gradient(170deg, #3d2818, #2b1b0f 60%, #1d120a)
+    fixed;
+}
+[data-theme="cabin"] .snow { opacity: 0.25; }
+[data-theme="minimal"] .snow { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

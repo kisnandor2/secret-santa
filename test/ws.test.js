@@ -7,6 +7,20 @@ import { openSocket, closeAllClients, createSession, joinSession, setupRoom } fr
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const soon = () => Date.now() + 86_400_000;
 
+function createTestJpeg() {
+  const exifSegment = Buffer.from([
+    0xff, 0xe1, 0x00, 0x12, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+    0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00,
+  ]);
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    exifSegment,
+    Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]),
+    Buffer.from([0x11, 0x22]),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+}
+
 // polls a server-side condition that settles asynchronously, such as a closed socket leaving the registry
 async function eventually(check, { timeout = 1000 } = {}) {
   const deadline = Date.now() + timeout;
@@ -281,10 +295,13 @@ describe('ws hub', () => {
       const room = await setupRoom(srv, { guests: 2 });
       await drawRoom(room);
       room.people[0].ws.send({ type: 'write_gift', text: 'my gift' });
-      assert.equal((await room.people[0].ws.next('sent_gift')).text, 'my gift');
+      const sent = await room.people[0].ws.next('sent_gift');
+      assert.equal(sent.text, 'my gift');
+      assert.equal(sent.image, null);
       const b = await room.host.ws.waitFor('board', (x) => x.boxes.length === 1);
       assert.equal(b.boxes[0].opened, false);
       assert.equal(b.boxes[0].text, null);
+      assert.equal(b.boxes[0].image, null);
     });
 
     it('WRONG_STAGE before draw', async () => {
@@ -301,6 +318,24 @@ describe('ws hub', () => {
       room.people[0].ws.send({ type: 'write_gift', text: 123 });
       const e = await room.people[0].ws.next('error');
       assert.equal(e.error, 'INVALID_INPUT');
+      assert.equal(e.re, 'write_gift');
+    });
+
+    it('GIFT_EMPTY when text is blank and no photo uploaded', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      room.people[0].ws.send({ type: 'write_gift', text: '' });
+      const e = await room.people[0].ws.next('error');
+      assert.equal(e.error, 'GIFT_EMPTY');
+      assert.equal(e.re, 'write_gift');
+    });
+
+    it('GIFT_EMPTY when text is missing and no photo uploaded', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      room.people[0].ws.send({ type: 'write_gift' });
+      const e = await room.people[0].ws.next('error');
+      assert.equal(e.error, 'GIFT_EMPTY');
       assert.equal(e.re, 'write_gift');
     });
   });
@@ -481,7 +516,9 @@ describe('ws hub', () => {
       await drawRoom(room);
       room.people[0].ws.send({ type: 'write_gift', text: 'my gift' });
       await room.host.ws.waitFor('board', (b) => b.boxes.length === 1);
-      assert.equal((await room.people[0].ws.next('sent_gift')).text, 'my gift');
+      const sent = await room.people[0].ws.next('sent_gift');
+      assert.equal(sent.text, 'my gift');
+      assert.equal(sent.image, null);
       await room.people[1].ws.none('sent_gift');
       await room.host.ws.none('sent_gift');
       for (const p of room.people) await p.ws.none('board');
@@ -565,7 +602,9 @@ describe('ws hub', () => {
       await room.people[0].ws.next('sent_gift');
       const again = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.people[0].token } });
       await again.next('welcome');
-      assert.equal((await again.next('sent_gift')).text, 'line one\nline two');
+      const sent = await again.next('sent_gift');
+      assert.equal(sent.text, 'line one\nline two');
+      assert.equal(sent.image, null);
     });
 
     it('nobody gets a sent_gift before writing', async () => {
@@ -586,6 +625,7 @@ describe('ws hub', () => {
         const [og] = m.ws.all('own_gift');
         assert.equal(og.claimed, false);
         assert.equal(og.text, null);
+        assert.equal(og.image, null);
       }
     });
   });
@@ -629,7 +669,9 @@ describe('ws hub', () => {
       const again = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.host.token } });
       await again.next('welcome');
       assert.equal(typeof (await again.next('match')).assignedName, 'string');
-      assert.equal((await again.next('own_gift')).claimed, false);
+      const og = await again.next('own_gift');
+      assert.equal(og.claimed, false);
+      assert.equal(og.image, null);
     });
   });
 
@@ -777,6 +819,123 @@ describe('ws hub', () => {
       } finally {
         await srv.close();
       }
+    });
+  });
+
+  describe('gift photos', () => {
+    it('after HTTP photo upload, sent_gift has non-null image and board shows the box', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      await fetch(`${srv.base}/api/sessions/${room.code}/gift-image`, {
+        method: 'PUT',
+        headers: { 'X-Santa-Token': room.people[0].token, 'Content-Type': 'image/jpeg' },
+        body: createTestJpeg(),
+      });
+      const sent = await room.people[0].ws.waitFor('sent_gift', (g) => g.image !== null);
+      assert.equal(typeof sent.image, 'string');
+      assert.equal(sent.text, null);
+      const board = await room.host.ws.waitFor('board', (b) => b.boxes.length === 1);
+      assert.equal(board.boxes[0].image, null);
+    });
+
+    it('photo-only gift allows open_presents to succeed', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      await fetch(`${srv.base}/api/sessions/${room.code}/gift-image`, {
+        method: 'PUT',
+        headers: { 'X-Santa-Token': room.people[0].token, 'Content-Type': 'image/jpeg' },
+        body: createTestJpeg(),
+      });
+      await fetch(`${srv.base}/api/sessions/${room.code}/gift-image`, {
+        method: 'PUT',
+        headers: { 'X-Santa-Token': room.people[1].token, 'Content-Type': 'image/jpeg' },
+        body: createTestJpeg(),
+      });
+      await fetch(`${srv.base}/api/sessions/${room.code}/gift-image`, {
+        method: 'PUT',
+        headers: { 'X-Santa-Token': room.host.token, 'Content-Type': 'image/jpeg' },
+        body: createTestJpeg(),
+      });
+      await room.people[0].ws.waitFor('sent_gift', (g) => g.image !== null);
+      await room.people[1].ws.waitFor('sent_gift', (g) => g.image !== null);
+      await room.host.ws.waitFor('sent_gift', (g) => g.image !== null);
+      room.host.ws.send({ type: 'open_presents' });
+      const board = await room.host.ws.waitFor('board', (b) => b.state === 'opened');
+      assert.equal(board.boxes.length, 3);
+    });
+
+    it('after unwrap, board box carries image id and host can GET the photo', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      await fetch(`${srv.base}/api/sessions/${room.code}/gift-image`, {
+        method: 'PUT',
+        headers: { 'X-Santa-Token': room.people[0].token, 'Content-Type': 'image/jpeg' },
+        body: createTestJpeg(),
+      });
+      // wrapped boxes never show their photo id; the giver's own sent_gift names the gift
+      const photoBox = await room.people[0].ws.waitFor('sent_gift', (g) => g.image !== null);
+      room.people[0].ws.send({ type: 'write_gift', text: 'gift text' });
+      room.people[1].ws.send({ type: 'write_gift', text: 'gift text 2' });
+      room.host.ws.send({ type: 'write_gift', text: 'host gift' });
+      await room.host.ws.waitFor('board', (b) => b.boxes.length === 3);
+      room.host.ws.send({ type: 'open_presents' });
+      await room.host.ws.waitFor('board', (b) => b.state === 'opened');
+      room.host.ws.send({ type: 'unwrap_gift', id: photoBox.id });
+      const unwrapped = await room.host.ws.waitFor('board', (b) => {
+        const box = b.boxes.find((x) => x.id === photoBox.id);
+        return box && box.opened && box.image !== null;
+      });
+      const imageId = unwrapped.boxes.find((x) => x.id === photoBox.id).image;
+      assert.equal(typeof imageId, 'string');
+      const res = await fetch(`${srv.base}/api/sessions/${room.code}/gifts/${photoBox.id}/image`, {
+        headers: { 'X-Santa-Token': room.host.token },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-type'), 'image/jpeg');
+      const bytes = Buffer.from(await res.arrayBuffer());
+      assert.ok(!bytes.includes(0xe1));
+    });
+
+    it('after delivery and claim, receiver gets own_gift with image and can GET it, another participant gets 403', async () => {
+      // three guests, so one is left who neither gave nor got the photo
+      const room = await setupRoom(srv, { guests: 3 });
+      await drawRoom(room);
+      await fetch(`${srv.base}/api/sessions/${room.code}/gift-image`, {
+        method: 'PUT',
+        headers: { 'X-Santa-Token': room.people[0].token, 'Content-Type': 'image/jpeg' },
+        body: createTestJpeg(),
+      });
+      await room.people[0].ws.waitFor('sent_gift', (g) => g.image !== null);
+      room.people[0].ws.send({ type: 'write_gift', text: 'gift text' });
+      room.people[1].ws.send({ type: 'write_gift', text: 'gift text 2' });
+      room.people[2].ws.send({ type: 'write_gift', text: 'gift text 3' });
+      room.host.ws.send({ type: 'write_gift', text: 'host gift' });
+      await room.host.ws.waitFor('board', (b) => b.boxes.length === 4);
+      room.host.ws.send({ type: 'open_presents' });
+      await room.host.ws.waitFor('board', (b) => b.state === 'opened');
+      const boxes = room.host.ws.all('board').find((b) => b.state === 'opened').boxes;
+      for (const box of boxes) room.host.ws.send({ type: 'unwrap_gift', id: box.id });
+      await room.host.ws.waitFor('board', (b) => b.boxes.every((box) => box.opened));
+      room.host.ws.send({ type: 'deliver' });
+      for (const m of members(room)) await m.ws.waitFor('own_gift', () => true);
+      // the photo's receiver is whoever its giver drew; an unclaimed own_gift hides the photo id
+      const giver = room.people[0];
+      const receiverName = giver.ws.all('match')[0].assignedName;
+      const receiver = members(room).find((m) => m.name === receiverName);
+      receiver.ws.send({ type: 'claim_gift' });
+      const claimed = await receiver.ws.waitFor('own_gift', (g) => g.claimed);
+      assert.equal(typeof claimed.image, 'string');
+      assert.equal(typeof claimed.id, 'string');
+      const res = await fetch(`${srv.base}/api/sessions/${room.code}/gifts/${claimed.id}/image`, {
+        headers: { 'X-Santa-Token': receiver.token },
+      });
+      assert.equal(res.status, 200);
+      // a guest who neither gave nor got it; the host may see every unwrapped photo, so not them
+      const other = room.people.find((m) => m !== giver && m !== receiver);
+      const forbidden = await fetch(`${srv.base}/api/sessions/${room.code}/gifts/${claimed.id}/image`, {
+        headers: { 'X-Santa-Token': other.token },
+      });
+      assert.equal(forbidden.status, 403);
     });
   });
 });

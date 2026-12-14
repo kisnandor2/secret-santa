@@ -8,8 +8,9 @@ accounts and no email. Sessions are persisted to SQLite so they survive a restar
 - **Participants** join with a name and a fun fact (anyone with the session code
   can join).
 - The host clicks **Draw** and sets a deadline for the gifts. Each giver writes a
-  text gift (1–800 characters) for their match and can change it until the
-  presents are opened. Late gifts are accepted, with a raised eyebrow.
+  gift for their match: text (1–800 characters), a photo, or both, and can change
+  it until the presents are opened. Late gifts are accepted, with a raised eyebrow.
+  Photos are shrunk in the browser and stripped of their camera metadata.
 - Only the host sees the presents: one wrapped box per gift, and how many are
   still missing. The host opens them one by one, then delivers them. Each
   receiver opens their own gift, and nobody else ever sees it.
@@ -41,8 +42,10 @@ folder deletes every session and archived result.
 
 ### Upgrading from an older version
 
-The database layout changed, and the app refuses to start on a database written
-by an older version rather than guess at it. Move the old file aside once:
+Databases from this version's predecessors with deadlines (schema 2 and 3)
+are upgraded in place on startup. Databases from the first open-join and the
+invite-only builds have another layout; the app refuses to start on them rather
+than guess. Move such a file aside once:
 
 ```bash
 docker compose run --rm --entrypoint sh santa -c 'mv /data/sessions.db /data/sessions-old.db'
@@ -106,6 +109,18 @@ interfaces, on port 81 by default.
 Browsers only allow the modern clipboard API on HTTPS or `localhost`. On
 `http://<ip>:81` the app falls back to an older method. If a browser still refuses,
 the link is also shown in a field under the session code: tap it and copy by hand.
+
+### Banners
+
+Ready-made banners, one per theme (1200×300 PNG), are in `collab/banners/`
+locally; copy them into the banner folder (`storage.bannerDir`) to offer them.
+Any PNG, JPG or WebP up to 1 MB works.
+
+### Caching and CDNs
+
+Each release's scripts and styles are served under `/a/<release>/…` and the page
+itself is never cached, so a browser can't mix files of two releases, whatever
+a CDN's browser cache TTL says.
 
 ## Configuration
 

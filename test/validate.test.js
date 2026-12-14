@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizeCode, parseName, parseFunFact, parseEventName, parseTheme, parseBanner,
-  parseGiftText, parseDeadline, parseJoinBody, parseCreateBody, BANNER_NAME,
+  parseGiftText, parseOptionalGiftText, parseDeadline, parseJoinBody, parseCreateBody, BANNER_NAME,
 } from '../src/validate.js';
 import { AppError } from '../src/errors.js';
 
@@ -226,6 +226,53 @@ describe('parseGiftText', () => {
 
   it('rejects non-string input', () => {
     assert.throws(() => parseGiftText(123), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('parseOptionalGiftText', () => {
+  it('returns null for undefined', () => {
+    assert.equal(parseOptionalGiftText(undefined), null);
+  });
+
+  it('returns null for null', () => {
+    assert.equal(parseOptionalGiftText(null), null);
+  });
+
+  it('returns null for empty string', () => {
+    assert.equal(parseOptionalGiftText(''), null);
+  });
+
+  it('returns null for whitespace-only string', () => {
+    assert.equal(parseOptionalGiftText('   '), null);
+    assert.equal(parseOptionalGiftText('\n\n'), null);
+    assert.equal(parseOptionalGiftText('  \n  \n  '), null);
+  });
+
+  it('returns parseGiftText result for normal text', () => {
+    const text = 'Here is a gift\nwith multiple lines';
+    const result = parseOptionalGiftText(text);
+    assert.equal(result, text);
+  });
+
+  it('keeps line breaks in result', () => {
+    const result = parseOptionalGiftText('line one\nline two\nline three');
+    assert.equal(result, 'line one\nline two\nline three');
+  });
+
+  it('throws INVALID_INPUT for text over 800 characters', () => {
+    const longText = 'x'.repeat(801);
+    assert.throws(() => parseOptionalGiftText(longText), { code: 'INVALID_INPUT' });
+  });
+
+  it('throws INVALID_INPUT for text with control characters', () => {
+    assert.throws(() => parseOptionalGiftText('gift\x00text'), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseOptionalGiftText('gift\x01text'), { code: 'INVALID_INPUT' });
+  });
+
+  it('throws INVALID_INPUT for non-string non-blank value', () => {
+    assert.throws(() => parseOptionalGiftText(123), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseOptionalGiftText(true), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseOptionalGiftText({}), { code: 'INVALID_INPUT' });
   });
 });
 

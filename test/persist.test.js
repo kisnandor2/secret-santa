@@ -377,12 +377,15 @@ describe('persist', () => {
     const hostMatch = snap.participants.find((p) => p.id === hostParticipant.assignedTo);
     assert.deepEqual(persistence.getArchivedResult(code, hostParticipant.token), {
       assignedName: hostMatch.name, assignedFunFact: hostMatch.funFact,
-      text: `Gift text for ${hostParticipant.id}`, sent: `Gift text for ${hostParticipant.assignedTo}`,
+      text: `Gift text for ${hostParticipant.id}`, image: false,
+      sent: `Gift text for ${hostParticipant.assignedTo}`, sentImage: false,
     });
 
     const bobResult = persistence.getArchivedResult(code, bobParticipant.token);
     assert.equal(bobResult.text, `Gift text for ${bobParticipant.id}`);
+    assert.equal(bobResult.image, false);
     assert.equal(bobResult.sent, `Gift text for ${bobParticipant.assignedTo}`);
+    assert.equal(bobResult.sentImage, false);
     persistence.close();
   });
 
@@ -399,7 +402,7 @@ describe('persist', () => {
     store.close(code, hostToken);
 
     assert.deepEqual(persistence.getArchivedResult(code, bob.token),
-      { assignedName: bobMatch.name, assignedFunFact: bobMatch.funFact, text: null, sent: null });
+      { assignedName: bobMatch.name, assignedFunFact: bobMatch.funFact, text: null, image: false, sent: null, sentImage: false });
     persistence.close();
   });
 
@@ -746,6 +749,353 @@ describe('persist', () => {
     persistence.close();
   });
 
+  it('mirrors a photo on setGiftImage', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    const bytes = Buffer.from('fake-photo-bytes');
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/png', bytes });
+    const db = new DatabaseSync(dbPath);
+    const [row] = db.prepare('SELECT * FROM gift_images WHERE code = ? AND giver_id = ?').all(code, participantId);
+    assert.equal(row.type, 'image/png');
+    assert.deepEqual(Buffer.from(row.bytes), bytes);
+    assert.ok(row.image_id);
+    db.close();
+    persistence.close();
+  });
+
+  it('replaces a photo on setGiftImage when one already exists', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/png', bytes: Buffer.from('first') });
+    const db = new DatabaseSync(dbPath);
+    const before = db.prepare('SELECT * FROM gift_images WHERE code = ? AND giver_id = ?').all(code, participantId);
+    assert.equal(before.length, 1);
+    const imageId1 = before[0].image_id;
+    db.close();
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/jpeg', bytes: Buffer.from('second') });
+    const db2 = new DatabaseSync(dbPath);
+    const after = db2.prepare('SELECT * FROM gift_images WHERE code = ? AND giver_id = ?').all(code, participantId);
+    assert.equal(after.length, 1);
+    assert.equal(after[0].type, 'image/jpeg');
+    assert.deepEqual(Buffer.from(after[0].bytes), Buffer.from('second'));
+    assert.notEqual(after[0].image_id, imageId1);
+    db2.close();
+    persistence.close();
+  });
+
+  it('removes a photo on setGiftImage(null)', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.writeGift(code, hostParticipant.token, 'text');
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/png', bytes: Buffer.from('photo') });
+    const db = new DatabaseSync(dbPath);
+    const before = db.prepare('SELECT * FROM gift_images WHERE code = ? AND giver_id = ?').all(code, participantId);
+    assert.equal(before.length, 1);
+    db.close();
+    store.setGiftImage(code, hostParticipant.token, null);
+    const db2 = new DatabaseSync(dbPath);
+    const after = db2.prepare('SELECT * FROM gift_images WHERE code = ? AND giver_id = ?').all(code, participantId);
+    assert.equal(after.length, 0);
+    db2.close();
+    persistence.close();
+  });
+
+  it('writeGift does not touch the photo row', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/png', bytes: Buffer.from('photo') });
+    const db = new DatabaseSync(dbPath);
+    const [before] = db.prepare('SELECT * FROM gift_images WHERE code = ? AND giver_id = ?').all(code, participantId);
+    const imageId1 = before.image_id;
+    db.close();
+    store.writeGift(code, hostParticipant.token, 'new text');
+    const db2 = new DatabaseSync(dbPath);
+    const [after] = db2.prepare('SELECT * FROM gift_images WHERE code = ? AND giver_id = ?').all(code, participantId);
+    assert.equal(after.image_id, imageId1);
+    assert.equal(after.type, 'image/png');
+    assert.deepEqual(Buffer.from(after.bytes), Buffer.from('photo'));
+    db2.close();
+    persistence.close();
+  });
+
+  it('loadAll includes photos in the image field', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    const bytes = Buffer.from('loadAll-photo');
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/png', bytes });
+    const [loaded] = persistence.loadAll();
+    const gift = loaded.gifts.find((g) => g.giverId === participantId);
+    assert.ok(gift.image);
+    assert.equal(gift.image.type, 'image/png');
+    assert.ok(Buffer.isBuffer(gift.image.bytes));
+    assert.deepEqual(gift.image.bytes, bytes);
+    persistence.close();
+  });
+
+  it('photos round-trip through store.restoreSessions', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store1 = makeStore();
+    const persistence1 = createPersistence({ dbPath, store: store1, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken, participantId } = store1.createSession(hostInput({ participate: true }));
+    store1.join(code, person('Bob', 'bf'));
+    store1.join(code, person('Cy', 'cf'));
+    store1.draw(code, hostToken, DEADLINE);
+    const snap1 = store1.exportSession(code);
+    const hostParticipant = snap1.participants.find((p) => p.id === participantId);
+    const bytes = Buffer.from('round-trip');
+    store1.setGiftImage(code, hostParticipant.token, { type: 'image/jpeg', bytes });
+    const giftId = store1.sentGift(code, participantId).id;
+    persistence1.close();
+    const store2 = makeStore();
+    const persistence2 = createPersistence({ dbPath, store: store2, log: fakeLog(), now: () => 1000 });
+    const loaded = persistence2.loadAll();
+    store2.restoreSessions(loaded);
+    const retrieved = store2.giftImage(code, hostToken, giftId);
+    assert.equal(retrieved.type, 'image/jpeg');
+    assert.deepEqual(retrieved.bytes, bytes);
+    persistence2.close();
+  });
+
+  it('archiving on close copies photos to archive and clears live rows', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/png', bytes: Buffer.from('archive-photo') });
+    store.close(code, hostToken);
+    const db = new DatabaseSync(dbPath);
+    const livePhotos = db.prepare('SELECT * FROM gift_images WHERE code = ?').all(code);
+    assert.equal(livePhotos.length, 0);
+    const [archived] = db.prepare('SELECT * FROM sessions_archive WHERE code = ?').all(code);
+    const archivedPhotos = db.prepare('SELECT * FROM gift_images_archive WHERE archive_id = ?').all(archived.archive_id);
+    assert.equal(archivedPhotos.length, 1);
+    assert.equal(archivedPhotos[0].giver_id, participantId);
+    assert.equal(archivedPhotos[0].type, 'image/png');
+    assert.deepEqual(Buffer.from(archivedPhotos[0].bytes), Buffer.from('archive-photo'));
+    db.close();
+    persistence.close();
+  });
+
+  it('getArchivedResult flags when photos exist', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    const { participantId: bobId } = store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      if (p.id === participantId) store.setGiftImage(code, p.token, { type: 'image/png', bytes: Buffer.from('host-photo') });
+      else store.writeGift(code, p.token, `text from ${p.name}`);
+    }
+    const bobParticipant = snap.participants.find((p) => p.id === bobId);
+    store.close(code, hostToken);
+    const result = persistence.getArchivedResult(code, bobParticipant.token);
+    const bobGiver = snap.participants.find((p) => p.assignedTo === bobId);
+    if (bobGiver.id === participantId) {
+      assert.equal(result.image, true);
+      assert.equal(result.text, null);
+    } else {
+      assert.equal(result.image, false);
+      assert.ok(result.text);
+    }
+    if (bobParticipant.id === participantId) {
+      assert.equal(result.sentImage, true);
+      assert.equal(result.sent, null);
+    } else {
+      assert.equal(result.sentImage, false);
+      assert.ok(result.sent);
+    }
+    persistence.close();
+  });
+
+  it('getArchivedImage returns the received photo', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    const { participantId: bobId } = store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    const bobParticipant = snap.participants.find((p) => p.id === bobId);
+    const bytes = Buffer.from('host-sent-photo');
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/png', bytes });
+    store.writeGift(code, bobParticipant.token, 'bob text');
+    store.close(code, hostToken);
+    const bobReceiver = snap.participants.find((p) => p.id === hostParticipant.assignedTo);
+    const receivedPhoto = persistence.getArchivedImage(code, bobReceiver.token, 'received');
+    assert.equal(receivedPhoto.type, 'image/png');
+    assert.ok(Buffer.isBuffer(receivedPhoto.bytes));
+    assert.deepEqual(receivedPhoto.bytes, bytes);
+    persistence.close();
+  });
+
+  it('getArchivedImage returns the sent photo', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    const bytes = Buffer.from('sent-photo');
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/jpeg', bytes });
+    store.close(code, hostToken);
+    const sentPhoto = persistence.getArchivedImage(code, hostParticipant.token, 'sent');
+    assert.equal(sentPhoto.type, 'image/jpeg');
+    assert.deepEqual(sentPhoto.bytes, bytes);
+    persistence.close();
+  });
+
+  it('getArchivedImage returns null when no photo exists', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) store.writeGift(code, p.token, 'text only');
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.close(code, hostToken);
+    assert.equal(persistence.getArchivedImage(code, hostParticipant.token, 'received'), null);
+    assert.equal(persistence.getArchivedImage(code, hostParticipant.token, 'sent'), null);
+    assert.equal(persistence.getArchivedImage(code, 'invalid-token', 'received'), null);
+    persistence.close();
+  });
+
+  it('a photo-only gift persists and loads with text null', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.setGiftImage(code, hostParticipant.token, { type: 'image/png', bytes: Buffer.from('only-photo') });
+    const db = new DatabaseSync(dbPath);
+    const [giftRow] = db.prepare('SELECT * FROM gifts WHERE code = ? AND giver_id = ?').all(code, participantId);
+    assert.equal(giftRow.text, null);
+    db.close();
+    const [loaded] = persistence.loadAll();
+    const gift = loaded.gifts.find((g) => g.giverId === participantId);
+    assert.equal(gift.text, null);
+    assert.ok(gift.image);
+    persistence.close();
+  });
+
+  it('a schema 3 database upgrades in place, keeps gifts, and accepts NULL text', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store1 = makeStore();
+    const first = createPersistence({ dbPath, store: store1, log: fakeLog(), now: () => 1000 });
+    const { code } = store1.createSession(hostInput({ participate: true }));
+    store1.join(code, person('Bob', 'bf'));
+    store1.join(code, person('Cy', 'cf'));
+    first.close();
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE gifts_v3 (code TEXT NOT NULL, giver_id TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL,
+        opened INTEGER NOT NULL, PRIMARY KEY (code, giver_id));
+      INSERT INTO gifts_v3 SELECT code, giver_id, id, text, opened FROM gifts WHERE text IS NOT NULL;
+      DROP TABLE gifts;
+      ALTER TABLE gifts_v3 RENAME TO gifts;
+      CREATE TABLE gifts_archive_v3 (archive_id INTEGER NOT NULL, giver_id TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL,
+        opened INTEGER NOT NULL, PRIMARY KEY (archive_id, giver_id));
+      INSERT INTO gifts_archive_v3 SELECT archive_id, giver_id, id, text, opened FROM gifts_archive WHERE text IS NOT NULL;
+      DROP TABLE gifts_archive;
+      ALTER TABLE gifts_archive_v3 RENAME TO gifts_archive;
+      DROP TABLE gift_images;
+      DROP TABLE gift_images_archive;
+      PRAGMA user_version = 3;
+    `);
+    db.close();
+    const persistence = createPersistence({ dbPath, store: makeStore(), log: fakeLog(), now: () => 1000 });
+    const [session] = persistence.loadAll();
+    assert.equal(session.code, code);
+    persistence.close();
+    const check = new DatabaseSync(dbPath);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 4);
+    const insert = check.prepare('INSERT INTO gifts (code, giver_id, id, text, opened) VALUES (?, ?, ?, ?, ?)');
+    insert.run('TEST-999', 'giver1', 'gift1', null, 0);
+    const [row] = check.prepare('SELECT * FROM gifts WHERE code = ?').all('TEST-999');
+    assert.equal(row.text, null);
+    check.close();
+  });
+
   it('startup fails with bad path', (t) => {
     // a regular file as the parent folder fails for every user, root included
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
@@ -792,9 +1142,9 @@ describe('persist', () => {
     const first = createPersistence({ dbPath, store: store1, log: fakeLog(), now: () => 1000 });
     const { code } = store1.createSession(hostInput({ participate: true }));
     first.close();
-    // turn the file back into what the previous build wrote: no deadline columns, schema 2
+    // turn the file back into what the previous build wrote: no deadline columns, no photo tables, schema 2
     const db = new DatabaseSync(dbPath);
-    db.exec('ALTER TABLE sessions DROP COLUMN deadline; ALTER TABLE sessions_archive DROP COLUMN deadline; PRAGMA user_version = 2');
+    db.exec('ALTER TABLE sessions DROP COLUMN deadline; ALTER TABLE sessions_archive DROP COLUMN deadline; DROP TABLE gift_images; DROP TABLE gift_images_archive; PRAGMA user_version = 2');
     db.close();
 
     const persistence = createPersistence({ dbPath, store: makeStore(), log: fakeLog(), now: () => 1000 });
@@ -803,7 +1153,7 @@ describe('persist', () => {
     assert.equal(session.deadline, null);
     persistence.close();
     const check = new DatabaseSync(dbPath);
-    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 4);
     check.close();
   });
 
@@ -873,7 +1223,7 @@ describe('persist', () => {
 
       const db = new DatabaseSync(dbPath);
       const { user_version } = db.prepare('PRAGMA user_version').get();
-      assert.equal(user_version, 3);
+      assert.equal(user_version, 4);
 
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
       const tableNames = tables.map((t) => t.name);
@@ -883,6 +1233,8 @@ describe('persist', () => {
       assert.ok(tableNames.includes('sessions_archive'));
       assert.ok(tableNames.includes('participants_archive'));
       assert.ok(tableNames.includes('gifts_archive'));
+      assert.ok(tableNames.includes('gift_images'));
+      assert.ok(tableNames.includes('gift_images_archive'));
 
       db.close();
       persistence.close();

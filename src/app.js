@@ -5,6 +5,7 @@ import { defaultConfig } from './config.js';
 import { createLogger } from './log.js';
 import { createStore } from './store.js';
 import { createPersistence } from './persist.js';
+import { loadAssets } from './assets.js';
 import { createBannerCatalog } from './banners.js';
 import { createClientAddress, createHostGate, createHttpApp } from './http.js';
 import { createHub } from './hub.js';
@@ -23,6 +24,7 @@ export function createApp(overrides = {}) {
     onListenerError: (err) => log.error('store_listener_error', { err }),
   });
   const banners = createBannerCatalog({ dir: config.BANNER_DIR });
+  const assets = loadAssets({ publicDir });
 
   const persistence = persistenceOverride !== undefined ? persistenceOverride
     : createPersistence({ dbPath: config.DB_PATH, store, log });
@@ -34,7 +36,7 @@ export function createApp(overrides = {}) {
 
   const server = http.createServer(createHttpApp({
     store, publicDir, log, banners, persistence, canHostFrom: createHostGate(config.ALLOWED_HOST_IPS),
-    clientAddress: createClientAddress(config.TRUSTED_PROXY_IPS),
+    clientAddress: createClientAddress(config.TRUSTED_PROXY_IPS), assets,
   }));
   const hub = createHub({ store, heartbeatMs: config.HEARTBEAT_MS, authTimeoutMs: config.AUTH_TIMEOUT_MS, log });
 
@@ -53,6 +55,7 @@ export function createApp(overrides = {}) {
     config,
     persistence,
     banners,
+    assets,
     listen: (port = config.PORT) => new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, () => resolve(server.address().port));

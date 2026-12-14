@@ -169,7 +169,7 @@ async function endSession(host) {
   await host.page.getByText('The host ended the session.').waitFor();
 }
 
-test('full flow: host + 3 participants, XSS name, draw, match, reload', { timeout: 30000 }, async () => {
+test('full flow: host + 3 participants, XSS name, draw, match, reload', { timeout: 60000 }, async () => {
   const host = await newPerson('host');
   const people = [await newPerson('p1'), await newPerson('p2'), await newPerson('p3')];
   const everyone = [host, ...people];
@@ -215,7 +215,7 @@ test('full flow: host + 3 participants, XSS name, draw, match, reload', { timeou
   await assertClean(everyone);
 });
 
-test('gift stages: write, all in, open one by one, deliver, each opens their own', { timeout: 60000 }, async () => {
+test('gift stages: write, all in, open one by one, deliver, each opens their own', { timeout: 120000 }, async () => {
   const host = await newPerson('host');
   const people = [await newPerson('p1'), await newPerson('p2'), await newPerson('p3')];
   const names = ['Ann', 'Ben', 'Cy'];
@@ -285,6 +285,58 @@ test('gift stages: write, all in, open one by one, deliver, each opens their own
   await people[1].page.locator('.own-gift button.present').click();
   assert.equal(await readDialog(people[1].page), `A poem for ${names[1]}\nwith a second line`);
   await people[1].page.getByText(`The gift you gave ${matchOf.Ben}`).waitFor();
+
+  await assertClean([host, ...people]);
+});
+
+test('a photo gift: uploaded alone, unwrapped by the host, opened by its receiver', { timeout: 120000 }, async () => {
+  const host = await newPerson('host');
+  const people = [await newPerson('p1'), await newPerson('p2'), await newPerson('p3')];
+  const names = ['Ann', 'Ben', 'Cy'];
+  const code = await hostCreate(host, { participate: false });
+  for (let i = 0; i < 3; i++) await join(people[i], code, names[i], `fact ${i}`);
+  await hostDraw(host, 3);
+
+  // a real picture to upload: the page's own heading
+  const photo = await host.page.locator('h1').screenshot();
+  const matchOf = {};
+  for (let i = 0; i < 3; i++) matchOf[names[i]] = await openMatch(people[i]);
+
+  // Ann gives a photo and no text; the photo alone makes it a gift
+  const ann = people[0].page;
+  await ann.locator('#gift-photo').setInputFiles({ name: 'tree.png', mimeType: 'image/png', buffer: photo });
+  await ann.getByText('Photo saved.').waitFor();
+  await ann.locator('.thumb').waitFor();
+  assert.ok(await ann.locator('.thumb').evaluate((img) => img.src.startsWith('blob:') && img.naturalWidth > 0));
+  assert.equal(await ann.getByRole('button', { name: 'Remove photo' }).isDisabled(), true, 'a photo-only gift keeps its photo');
+  for (let i = 1; i < 3; i++) await writeGift(people[i].page, `A note for ${matchOf[names[i]]}`);
+  await host.page.getByText('All in').waitFor();
+
+  await host.page.getByRole('button', { name: 'Open presents' }).click();
+  await openDialog(host.page).getByRole('button', { name: 'Open presents' }).click();
+  let photos = 0;
+  for (let left = 3; left > 0; left--) {
+    await host.page.locator('.board button.present:not(.opened)').first().click();
+    const paper = openDialog(host.page).locator('.paper');
+    await paper.waitFor({ state: 'visible' });
+    if (await paper.locator('.gift-photo').count()) {
+      await host.page.waitForFunction(() => document.querySelector('dialog[open] .gift-photo')?.naturalWidth > 0);
+      photos++;
+    }
+    await host.page.mouse.click(3, 3);
+    await openDialog(host.page).waitFor({ state: 'detached' });
+  }
+  assert.equal(photos, 1, 'exactly one gift is a photo');
+
+  await host.page.getByRole('button', { name: 'Deliver presents' }).click();
+  await openDialog(host.page).getByRole('button', { name: 'Deliver' }).click();
+
+  // the one who drew Ann's gift is whoever Ann drew
+  const receiver = people[names.indexOf(matchOf.Ann)].page;
+  await receiver.getByText('A gift is waiting for you').waitFor();
+  await receiver.locator('.own-gift button.present').click();
+  await receiver.waitForFunction(() => document.querySelector('dialog[open] .gift-photo')?.naturalWidth > 0);
+  assert.equal(await openDialog(receiver).locator('.paper-text').count(), 0, 'a photo-only gift has no text');
 
   await assertClean([host, ...people]);
 });

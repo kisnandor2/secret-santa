@@ -19,26 +19,55 @@ describe('static files', () => {
 
   after(() => srv.close());
 
-  it('GET / returns index.html with security headers', async () => {
+  it('GET / returns index.html with security headers, never cached, pointing at this release', async () => {
     const res = await fetch(`${srv.base}/`);
     assert.equal(res.status, 200);
     const body = await res.text();
     assert.ok(body.toLowerCase().includes('<!doctype html>'));
     assert.ok(res.headers.get('content-security-policy'));
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const { prefix } = srv.app.assets;
+    assert.ok(body.includes(`src="${prefix}/js/main.js"`));
+    assert.ok(body.includes(`href="${prefix}/style.css"`));
+    assert.ok(body.includes(`src="${prefix}/vendor/confetti.browser.min.js"`));
   });
 
-  it('a file under public/js is served', async () => {
+  it('/index.html is the same page as /', async () => {
+    const [a, b] = await Promise.all([fetch(`${srv.base}/`), fetch(`${srv.base}/index.html`)]);
+    assert.equal(await b.text(), await a.text());
+    assert.equal(b.headers.get('cache-control'), 'no-store');
+  });
+
+  it('this release serves its files under its prefix, cacheable for good', async () => {
+    const res = await fetch(`${srv.base}${srv.app.assets.prefix}/js/main.js`);
+    assert.equal(res.status, 200);
+    assert.ok(res.headers.get('content-type').startsWith('text/javascript'));
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.ok(res.headers.get('content-security-policy'));
+  });
+
+  it('another release prefix, or a missing file under this one, is a 404, never the page', async () => {
+    for (const url of ['/a/000000000000/js/main.js', `${srv.app.assets.prefix}/js/nope.js`, '/a/']) {
+      const res = await fetch(`${srv.base}${url}`);
+      assert.equal(res.status, 404, url);
+      assert.ok(!(await res.text()).toLowerCase().includes('<!doctype html>'), url);
+    }
+  });
+
+  it('unversioned files still answer, but are never cached', async () => {
     const res = await fetch(`${srv.base}/js/main.js`);
     assert.equal(res.status, 200);
     assert.ok(res.headers.get('content-type').startsWith('text/javascript'));
+    assert.equal(res.headers.get('cache-control'), 'no-store');
   });
 
-  it('unknown GET returns the SPA index', async () => {
+  it('unknown GET returns the SPA index, never cached', async () => {
     const res = await fetch(`${srv.base}/unknown-path`);
     assert.equal(res.status, 200);
     const body = await res.text();
     assert.ok(body.toLowerCase().includes('<!doctype html>'));
+    assert.equal(res.headers.get('cache-control'), 'no-store');
   });
 
   it('deep link returns the SPA index', async () => {

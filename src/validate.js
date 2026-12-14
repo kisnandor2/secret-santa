@@ -66,6 +66,11 @@ export function parseGiftText(raw) {
   return parseText(raw, 'Gift', 1, 800, { multiline: true });
 }
 
+// the text part of a gift that may also have a photo: blank means none, and the store decides whether that is enough
+export function parseOptionalGiftText(raw) {
+  return isBlank(raw) || (typeof raw === 'string' && raw.trim() === '') ? null : parseGiftText(raw);
+}
+
 const DEADLINE_MAX_MS = 366 * 86_400_000;
 
 /**

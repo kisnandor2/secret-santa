@@ -120,16 +120,26 @@ export function createStore({
     emit({ type: 'drawn', code });
   }
 
-  // keyed by giver so a rewrite replaces the gift; the gift id survives so its board box does not jump
-  function writeGift(code, token, text) {
+  // A gift is text, a photo or both, keyed by its giver so a rewrite replaces it; the gift id survives so
+  // its board box does not jump. A change that would leave neither text nor photo is refused.
+  function updateGift(code, token, change) {
     const s = getSession(code);
     const me = participantByToken(s, token);
     if (!me) fail('FORBIDDEN');
     if (s.state !== 'drawn') fail('WRONG_STAGE');
-    const existing = s.gifts.get(me.id);
-    s.gifts.set(me.id, { id: existing?.id ?? genId(), text, opened: false });
-    emit({ type: 'gift_written', code, participantId: me.id });
+    const before = s.gifts.get(me.id);
+    const next = { text: before?.text ?? null, image: before?.image ?? null, ...change };
+    if (next.text === null && next.image === null) fail('GIFT_EMPTY');
+    s.gifts.set(me.id, { id: before?.id ?? genId(), ...next, opened: false });
+    emit({ type: 'gift_written', code, participantId: me.id, image: 'image' in change });
   }
+
+  // text: validated, or null to keep only the photo
+  const writeGift = (code, token, text) => updateGift(code, token, { text });
+
+  // image: { type, bytes } already checked and stripped, or null to remove the photo; each photo gets its own id
+  const setGiftImage = (code, token, image) =>
+    updateGift(code, token, { image: image && { id: genId(), type: image.type, bytes: image.bytes } });
 
   function openPresents(code, token) {
     const s = getSession(code);
@@ -167,17 +177,34 @@ export function createStore({
     const me = participantByToken(s, token);
     if (!me) fail('FORBIDDEN');
     if (s.state !== 'delivered') fail('NOT_DELIVERED');
-    const text = giftFor(s, me.id);
+    const gift = giftFor(s, me.id);
     if (!s.claimed.has(me.id)) {
       s.claimed.add(me.id);
       emit({ type: 'gift_claimed', code, participantId: me.id });
     }
-    return { text };
+    return { text: gift?.text ?? null };
   }
 
   function giftFor(s, receiverId) {
     const giver = [...s.participants.values()].find((p) => p.assignedTo === receiverId);
-    return giver ? s.gifts.get(giver.id)?.text ?? null : null;
+    return giver ? s.gifts.get(giver.id) ?? null : null;
+  }
+
+  // a photo goes to whoever may see its gift: the giver always, the host once unwrapped, the receiver once opened
+  function giftImage(code, token, giftId) {
+    const s = getSession(code);
+    const entry = [...s.gifts].find(([, g]) => g.id === giftId);
+    if (!entry) fail('UNKNOWN_GIFT');
+    const [giverId, gift] = entry;
+    const me = participantByToken(s, token);
+    const receiverId = s.participants.get(giverId)?.assignedTo;
+    const allowed = me?.id === giverId
+      || (tokenEquals(token, s.hostToken) && gift.opened)
+      || (me !== null && me.id === receiverId && s.state === 'delivered' && s.claimed.has(me.id));
+    if (!allowed) fail('FORBIDDEN');
+    // the page only asks for photos that exist; this answers hand-made requests
+    if (!gift.image) fail('NOT_FOUND', 'No such photo.');
+    return { type: gift.image.type, bytes: gift.image.bytes };
   }
 
   function close(code, token) {
@@ -199,12 +226,14 @@ export function createStore({
     const s = getSession(code);
     if (s.state !== 'delivered') return null;
     const claimed = s.claimed.has(participantId);
-    return { claimed, text: claimed ? giftFor(s, participantId) : null };
+    const gift = claimed ? giftFor(s, participantId) : null;
+    return { claimed, id: gift?.id ?? null, text: gift?.text ?? null, image: gift?.image?.id ?? null };
   }
 
-  // the giver keeps seeing their own words in every later stage; null until they write
+  // the giver keeps seeing their own gift in every later stage; null until they write or add a photo
   function sentGift(code, participantId) {
-    return getSession(code).gifts.get(participantId)?.text ?? null;
+    const g = getSession(code).gifts.get(participantId);
+    return g ? { id: g.id, text: g.text, image: g.image?.id ?? null } : null;
   }
 
   function setDeadline(code, token, deadline) {
@@ -244,7 +273,7 @@ export function createStore({
       : s.boardOrder;
     return givers.map((giverId) => {
       const g = s.gifts.get(giverId);
-      return { id: g.id, opened: g.opened, text: g.opened ? g.text : null };
+      return { id: g.id, opened: g.opened, text: g.opened ? g.text : null, image: g.opened ? g.image?.id ?? null : null };
     });
   }
 
@@ -269,7 +298,9 @@ export function createStore({
       code: s.code, hostToken: s.hostToken, hostParticipantId: s.hostParticipantId,
       createdAt: s.createdAt, state: s.state, deadline: s.deadline, event: { ...s.event },
       participants: [...s.participants.values()].map((p) => ({ ...p })),
-      gifts: [...s.gifts].map(([giverId, g]) => ({ giverId, id: g.id, text: g.text, opened: g.opened })),
+      gifts: [...s.gifts].map(([giverId, g]) => ({
+        giverId, id: g.id, text: g.text, image: g.image && { ...g.image }, opened: g.opened,
+      })),
       boardOrder: [...s.boardOrder],
       claimed: [...s.claimed],
     };
@@ -278,7 +309,9 @@ export function createStore({
   function restoreSessions(list) {
     for (const data of list) {
       const participants = new Map(data.participants.map((p) => [p.id, { ...p }]));
-      const gifts = new Map(data.gifts.map((g) => [g.giverId, { id: g.id, text: g.text, opened: g.opened }]));
+      const gifts = new Map(data.gifts.map((g) => [g.giverId, {
+        id: g.id, text: g.text, image: g.image ? { ...g.image } : null, opened: g.opened,
+      }]));
       sessions.set(data.code, {
         code: data.code, hostToken: data.hostToken, hostParticipantId: data.hostParticipantId,
         createdAt: data.createdAt, state: data.state, deadline: data.deadline, event: { ...data.event },
@@ -289,7 +322,7 @@ export function createStore({
   }
 
   return {
-    createSession, join, authenticate, removeParticipant, draw, writeGift, openPresents, unwrapGift,
+    createSession, join, authenticate, removeParticipant, draw, writeGift, setGiftImage, giftImage, openPresents, unwrapGift,
     deliver, claimGift, close, setDeadline, matchFor, ownGift, sentGift, stageOf, eventOf, hostView, board,
     participantName,
     on, size: () => sessions.size, dispose, exportSession, restoreSessions,

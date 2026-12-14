@@ -1,7 +1,7 @@
 // WebSocket server: auth, registry, fan-out, heartbeat — see plan-impl.md §7
 import { WebSocketServer, WebSocket } from 'ws';
 import { AppError, fail } from './errors.js';
-import { normalizeCode, parseDeadline, parseGiftText } from './validate.js';
+import { normalizeCode, parseDeadline, parseOptionalGiftText } from './validate.js';
 
 // AUTH_TIMEOUT is deliberately outside 4000–4999 so the client retries instead of discarding its token.
 const CLOSE = Object.freeze({ AUTH_TIMEOUT: 1008, AUTH: 4001, NOT_FOUND: 4004, SESSION_CLOSED: 4010, REMOVED: 4011 });
@@ -99,12 +99,12 @@ export function createHub({ store, heartbeatMs, authTimeoutMs, log, now = Date.n
 
   function sendOwnGift(ws, code, pid) {
     const gift = store.ownGift(code, pid);
-    if (gift) send(ws, { type: 'own_gift', claimed: gift.claimed, text: gift.text });
+    if (gift) send(ws, { type: 'own_gift', claimed: gift.claimed, id: gift.id, text: gift.text, image: gift.image });
   }
 
   function sendSentGift(ws, code, pid) {
-    const text = store.sentGift(code, pid);
-    if (text !== null) send(ws, { type: 'sent_gift', text });
+    const gift = store.sentGift(code, pid);
+    if (gift) send(ws, { type: 'sent_gift', id: gift.id, text: gift.text, image: gift.image });
   }
 
   function welcome(ws) {
@@ -151,7 +151,7 @@ export function createHub({ store, heartbeatMs, authTimeoutMs, log, now = Date.n
     switch (msg.type) {
       case 'start_draw': return store.draw(code, token, parseDeadline(msg.deadline, { now: now() }));
       case 'set_deadline': return store.setDeadline(code, token, parseDeadline(msg.deadline, { now: now() }));
-      case 'write_gift': return store.writeGift(code, token, parseGiftText(msg.text));
+      case 'write_gift': return store.writeGift(code, token, parseOptionalGiftText(msg.text));
       case 'open_presents': return store.openPresents(code, token);
       case 'unwrap_gift':
         if (typeof msg.id !== 'string') fail('INVALID_INPUT', 'Gift id must be text.');

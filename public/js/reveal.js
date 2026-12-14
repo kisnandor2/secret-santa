@@ -1,4 +1,5 @@
 // Gift-box reveal component + confetti
+import { bow } from './bow.js';
 import { el } from './dom.js';
 
 export const reducedMotion = () =>
@@ -31,7 +32,7 @@ export function createReveal({ assignedName, assignedFunFact, onOpen } = {}) {
     class: 'gift',
     'aria-label': 'Gift box. Activate to open and see who you drew.',
   },
-    el('span', { class: 'gift-lid' }),
+    el('span', { class: 'gift-lid' }, bow()),
     el('span', { class: 'gift-body' }),
     el('span', { class: 'gift-ribbon' }),
   );

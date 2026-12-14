@@ -1,24 +1,7 @@
 // Gift boxes, the gift dialog and the delivery shuffle — see plan-impl.md §8.7
+import { bow } from './bow.js';
 import { el } from './dom.js';
 import { fireConfetti, reducedMotion } from './reveal.js';
-
-const SVG = 'http://www.w3.org/2000/svg';
-
-function svg(tag, attrs) {
-  const node = document.createElementNS(SVG, tag);
-  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-  return node;
-}
-
-function bow() {
-  const node = svg('svg', { class: 'bow', viewBox: '0 0 46 30', 'aria-hidden': 'true', focusable: 'false' });
-  node.append(
-    svg('path', { class: 'bow-loops', d: 'M23 15 C14 1 2 2 3 11 C4 19 16 17 23 15 Z M23 15 C32 1 44 2 43 11 C42 19 30 17 23 15 Z' }),
-    svg('path', { class: 'bow-tails', d: 'M23 15 L15 29 M23 15 L31 29' }),
-    svg('circle', { class: 'bow-knot', cx: '23', cy: '15', r: '3.4' }),
-  );
-  return node;
-}
 
 /**
  * A gift box: body, lid and bow. An opened one keeps its box, with the lid tipped open.
@@ -38,9 +21,10 @@ const SHAKE = [
 ];
 
 /**
- * One modal for reading a gift. show(text, { unwrap }) plays the unwrap first: the box shakes,
- * the lid flies off, then the text fills the dialog and scrolls. A click outside the dialog or
- * Escape closes it, which also stops an unwrap that is still playing.
+ * One modal for reading a gift. show(text, { unwrap, photo }) plays the unwrap first: the box shakes,
+ * the lid flies off, then the gift fills the dialog and scrolls. `photo` is a promise of an image URL
+ * (or null): it loads while the box unwraps. A click outside the dialog or Escape closes it, which also
+ * stops an unwrap that is still playing.
  */
 export function createGiftDialog() {
   const title = el('h2', { class: 'gift-dlg-title', id: 'gift-dlg-title' });
@@ -91,11 +75,13 @@ export function createGiftDialog() {
 
   return {
     dialog,
-    show(text, { unwrap: play = false, heading = 'A gift for you' } = {}) {
+    show(text, { unwrap: play = false, heading = 'A gift for you', photo = null } = {}) {
       stop();
       const mine = ++run;
       title.textContent = heading;
-      paper.textContent = text;
+      const img = photo ? el('img', { class: 'gift-photo', alt: 'The photo in this gift' }) : null;
+      photo?.then((url) => { if (url && mine === run) img.src = url; });
+      paper.replaceChildren(img ?? '', text ? el('div', { class: 'paper-text' }, text) : '');
       paper.hidden = true;
       if (!dialog.open) dialog.showModal();
       if (play && !reducedMotion()) unwrap(mine);

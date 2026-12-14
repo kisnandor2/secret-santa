@@ -20,6 +20,9 @@ export const ERR = Object.freeze({
   NOT_ALL_OPENED:      { status: 409, message: 'Open every gift before delivering them.' },
   UNKNOWN_GIFT:        { status: 404, message: 'No such gift.' },
   NOT_DELIVERED:       { status: 409, message: 'Gifts have not been delivered yet.' },
+  IMAGE_TOO_LARGE:     { status: 413, message: 'That photo is too large. Photos can be up to 5 MB.' },
+  UNSUPPORTED_IMAGE:   { status: 415, message: 'Photos must be PNG, JPEG or WebP.' },
+  GIFT_EMPTY:          { status: 400, message: 'Write something or add a photo.' },
   SESSION_LIMIT:       { status: 503, message: 'Too many active sessions. Try again later.' },
 });
 

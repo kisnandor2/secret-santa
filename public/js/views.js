@@ -188,7 +188,7 @@ function renderBoard({ state, expected, boxes, onUnwrap = null, onRead }) {
     ? (expected === 0 ? 'All in' : `${plural(expected, 'more gift')} expected`)
     : (wrapped === 0 ? 'All opened' : `${wrapped} still wrapped`);
   const items = boxes.map((b) => el('li', { class: 'board-slot' }, b.opened
-    ? giftBox({ opened: true, label: 'An opened gift. Activate to read it.', onOpen: () => onRead(b.text) })
+    ? giftBox({ opened: true, label: 'An opened gift. Activate to read it.', onOpen: () => onRead(b) })
     : giftBox({ label: onUnwrap ? 'A wrapped gift. Activate to unwrap it.' : 'A wrapped gift', onOpen: onUnwrap && (() => onUnwrap(b.id)) })));
   return el('section', { class: 'board-wrap', 'aria-label': 'Presents' },
     el('p', { class: 'counter', role: 'status' }, counter),
@@ -202,9 +202,41 @@ function renderBoard({ state, expected, boxes, onUnwrap = null, onRead }) {
  * A person's own part of the event: their match, the gift they write for them, and later the gift
  * someone wrote for them. Shared by participants and a participating host.
  */
+// a saved gift as it reads back: its photo (when loaded) above its text
+function giftPaper(gift, photoUrl) {
+  const url = gift.image ? photoUrl(gift) : null;
+  return el('div', { class: 'paper small' },
+    url ? el('img', { class: 'gift-photo', src: url, alt: 'The photo in this gift' }) : null,
+    gift.text ? el('div', { class: 'paper-text' }, gift.text) : null);
+}
+
+// the photo part of the writer: add, replace or remove, one photo per gift
+function photoControls({ sentGift, pending, photoUrl, onPhoto, onRemovePhoto }) {
+  const busy = pending === 'photo';
+  const input = el('input', { id: 'gift-photo', type: 'file', accept: 'image/png,image/jpeg,image/webp', hidden: '' });
+  input.addEventListener('change', () => { if (input.files[0]) onPhoto(input.files[0]); });
+  const choose = el('button', { type: 'button', class: 'btn secondary', onclick: () => input.click() },
+    sentGift?.image ? 'Replace photo' : 'Add a photo');
+  choose.disabled = busy;
+  const url = sentGift?.image ? photoUrl(sentGift) : null;
+  const parts = [input];
+  if (sentGift?.image) {
+    const remove = el('button', { type: 'button', class: 'btn ghost', onclick: onRemovePhoto }, 'Remove photo');
+    // a gift needs text or a photo: the photo can only go once there is saved text to keep
+    remove.disabled = busy || !sentGift.text;
+    parts.push(url ? el('img', { class: 'thumb', src: url, alt: 'Your photo' }) : el('p', { class: 'hint' }, 'Loading your photo…'),
+      el('div', { class: 'row' }, choose, remove));
+    if (!sentGift.text) parts.push(el('p', { class: 'hint' }, 'To remove the photo, save some text first.'));
+  } else {
+    parts.push(choose);
+  }
+  if (busy) parts.push(el('p', { class: 'hint', role: 'status' }, 'Uploading your photo…'));
+  return el('div', { class: 'stack photo-part' }, parts);
+}
+
 function renderMyPart({
   state, deadline, now, match, matchOpened, animateMatch, onMatchOpened, sentGift, draft, pending, onDraft, onSave,
-  ownGift, arriving, onClaim, onRead,
+  photoUrl, onPhoto, onRemovePhoto, ownGift, arriving, onClaim, onRead,
 }) {
   if (!match) return el('p', { class: 'hint center', role: 'status' }, 'Waiting for your match…');
   const reveal = createReveal({ ...match, onOpen: onMatchOpened });
@@ -213,13 +245,14 @@ function renderMyPart({
 
   if (matchOpened && state === 'drawn') {
     const text = el('textarea', { id: 'gift-text', maxlength: String(GIFT_MAX), rows: '8', placeholder: 'A poem, a story, a few kind words…' });
-    text.value = draft ?? sentGift ?? '';
+    const savedText = sentGift?.text ?? '';
+    text.value = draft ?? savedText;
     const count = el('span', { class: 'hint' }, `${[...text.value].length} / ${GIFT_MAX}`);
     text.addEventListener('input', () => {
       count.textContent = `${[...text.value].length} / ${GIFT_MAX}`;
       onDraft(text.value);
     });
-    const unsaved = draft !== null && draft !== sentGift;
+    const unsaved = draft !== null && draft !== savedText;
     const status = sentGift === null
       ? 'Not saved yet.'
       : unsaved ? 'Changes not saved yet.' : 'Saved. You can change it until the presents are opened.';
@@ -231,15 +264,21 @@ function renderMyPart({
       field('gift-text', `Your gift for ${match.assignedName}`, text),
       el('div', { class: 'row writer-foot' }, el('p', { class: 'hint', role: 'status' }, status), count),
       save);
+    const err = errorBox();
+    form.insertBefore(photoControls({ sentGift, pending, photoUrl, onPhoto, onRemovePhoto }), save);
+    form.insertBefore(err, save);
     form.addEventListener('submit', (ev) => {
       ev.preventDefault();
-      if (!save.disabled) onSave(text.value);
+      if (save.disabled) return;
+      if (!text.value.trim() && !sentGift?.image) return showError(err, 'Write something or add a photo.');
+      showError(err, '');
+      onSave(text.value);
     });
     parts.push(form);
   } else if (sentGift !== null) {
     parts.push(el('section', { class: 'stack' },
       el('h2', { class: 'part-title' }, `The gift you gave ${match.assignedName}`),
-      el('div', { class: 'paper small' }, sentGift)));
+      giftPaper(sentGift, photoUrl)));
   }
 
   if (state === 'delivered' && ownGift) {
@@ -250,7 +289,7 @@ function renderMyPart({
         opened: ownGift.claimed,
         label: ownGift.claimed ? 'Your gift. Activate to read it again.' : 'Your gift. Activate to open it.',
         disabled: pending === 'claim_gift',
-        onOpen: ownGift.claimed ? () => onRead(ownGift.text) : onClaim,
+        onOpen: ownGift.claimed ? () => onRead(ownGift) : onClaim,
       }),
       el('p', { class: 'hint' }, ownGift.claimed ? 'Tap it to read it again.' : 'Tap it to open it.')));
   }
@@ -370,22 +409,24 @@ export function renderHostRoom({
 }
 
 /** A closed session, looked up by the person's own token: their match, and both gifts when there are any. */
-export function renderArchivedResult({ message, result, boxOpened, onOpened, onRead, onBack }) {
+export function renderArchivedResult({ message, result, boxOpened, onOpened, onRead, photoUrl, onBack }) {
   const r = createReveal({ assignedName: result.assignedName, assignedFunFact: result.assignedFunFact, onOpen: onOpened });
   if (boxOpened) r.open(false);
+  const received = { text: result.text, image: result.image ? 'archive:received' : null };
+  const sent = { text: result.sent, image: result.sentImage ? 'archive:sent' : null };
   return el('section', { class: 'view view-reveal' },
     logo(),
     el('p', { class: 'ended-msg', role: 'status' }, message),
     r.node,
-    result.text !== null && result.text !== undefined
+    received.text || received.image
       ? el('section', { class: 'own-gift stack center' },
         el('h2', { class: 'part-title' }, 'Your gift'),
-        giftBox({ big: true, opened: true, label: 'Your gift. Activate to read it.', onOpen: () => onRead(result.text) }))
+        giftBox({ big: true, opened: true, label: 'Your gift. Activate to read it.', onOpen: () => onRead(received) }))
       : null,
-    result.sent
+    sent.text || sent.image
       ? el('section', { class: 'stack' },
         el('h2', { class: 'part-title' }, `The gift you gave ${result.assignedName}`),
-        el('div', { class: 'paper small' }, result.sent))
+        giftPaper(sent, photoUrl))
       : null,
     el('button', { type: 'button', class: 'btn link', onclick: onBack }, 'Back to start'),
   );

@@ -2,7 +2,9 @@
 import net from 'node:net';
 import path from 'node:path';
 import express from 'express';
-import { AppError, fail } from './errors.js';
+import { loadAssets } from './assets.js';
+import { AppError, ERR, fail } from './errors.js';
+import { MAX_IMAGE_BYTES, parseImage } from './images.js';
 import { THEMES } from './themes.js';
 import { normalizeCode, parseCreateBody, parseJoinBody } from './validate.js';
 
@@ -10,7 +12,7 @@ const CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self'",
-  "img-src 'self' data:",
+  "img-src 'self' data: blob:", // blob: photos fetched with the token, then shown from memory
   "connect-src 'self' ws: wss:",
   "worker-src 'self' blob:", // canvas-confetti may render in a blob worker
   "frame-ancestors 'none'",
@@ -47,7 +49,7 @@ export function createClientAddress(trustedProxies = []) {
 
 export function createHttpApp({
   store, publicDir, log, banners, persistence = null, canHostFrom = () => false,
-  clientAddress = (req) => req.socket.remoteAddress,
+  clientAddress = (req) => req.socket.remoteAddress, assets = loadAssets({ publicDir }),
 }) {
   const app = express();
   app.disable('x-powered-by');
@@ -97,6 +99,36 @@ export function createHttpApp({
   });
 
   // one token -> one gift, never a participant list; a live session's gift only travels over the websocket
+  // photos: the token goes in a header, never the URL, so it stays out of logs and browser history
+  const tokenOf = (req) => req.get('x-santa-token');
+  const sendImage = (res, { type, bytes }) => res.set({ 'Content-Type': type, 'Content-Disposition': 'inline' }).send(bytes);
+  const imageBody = express.raw({ type: ['image/png', 'image/jpeg', 'image/webp'], limit: MAX_IMAGE_BYTES });
+
+  api.put('/sessions/:code/gift-image', imageBody, (req, res) => {
+    const code = normalizeCode(req.params.code);
+    store.setGiftImage(code, tokenOf(req), parseImage(req.body));
+    log.info('gift_image_set', { code });
+    res.status(204).end();
+  });
+
+  api.delete('/sessions/:code/gift-image', (req, res) => {
+    const code = normalizeCode(req.params.code);
+    store.setGiftImage(code, tokenOf(req), null);
+    log.info('gift_image_removed', { code });
+    res.status(204).end();
+  });
+
+  api.get('/sessions/:code/gifts/:giftId/image', (req, res) => {
+    sendImage(res, store.giftImage(normalizeCode(req.params.code), tokenOf(req), req.params.giftId));
+  });
+
+  api.get('/sessions/:code/result/image', (req, res) => {
+    const which = req.query.which === 'sent' ? 'sent' : 'received';
+    const image = persistence?.getArchivedImage(normalizeCode(req.params.code), tokenOf(req), which) ?? null;
+    if (!image) fail('NOT_FOUND', 'No such photo.');
+    sendImage(res, image);
+  });
+
   api.get('/sessions/:code/result', (req, res) => {
     const code = normalizeCode(req.params.code);
     const result = persistence?.getArchivedResult(code, req.query.token) ?? null;
@@ -107,16 +139,26 @@ export function createHttpApp({
   api.use((req, res) => res.status(404).json({ error: 'NOT_FOUND', message: 'Unknown API endpoint.' }));
   app.use('/api', api);
 
-  app.use(express.static(publicDir, { index: 'index.html', etag: true, maxAge: 0 }));
+  // the page itself is never cached: it names the release every other file comes from
+  const sendIndex = (req, res) => res.set('Cache-Control', 'no-store').type('html').send(assets.indexHtml);
+  app.get(['/', '/index.html'], sendIndex);
+  // one release's files never change under their prefix, so browsers and CDNs may keep them for good
+  app.use(assets.prefix, express.static(publicDir, { index: false, immutable: true, maxAge: '365d' }));
+  // an older release's prefix: a 404 makes such a page fail visibly instead of mixing in newer files
+  app.use('/a', (req, res) => res.status(404).type('text').send('Not found.'));
+  // unversioned paths still answer, for pages opened before a restart, but are never cached
+  app.use(express.static(publicDir, { index: false, setHeaders: (res) => res.set('Cache-Control', 'no-store') }));
 
   // SPA fallback: deep links like /?s=CODE or /anything render the app
-  const indexFile = path.join(publicDir, 'index.html');
-  app.use((req, res, next) => (req.method === 'GET' ? res.sendFile(indexFile) : next()));
+  app.use((req, res, next) => (req.method === 'GET' ? sendIndex(req, res) : next()));
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     if (err instanceof AppError) {
       return res.status(err.status).json({ error: err.code, message: err.message });
+    }
+    if (err.type === 'entity.too.large' && req.is('image/*')) {
+      return res.status(ERR.IMAGE_TOO_LARGE.status).json({ error: 'IMAGE_TOO_LARGE', message: ERR.IMAGE_TOO_LARGE.message });
     }
     if (err.status === 404) { // sendFile on a banner removed between listing and serving
       return res.status(404).json({ error: 'NOT_FOUND', message: 'Not found.' });

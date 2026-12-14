@@ -15,6 +15,20 @@ const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 
 let tempDir, bannerPath;
 
+function createTestJpeg() {
+  const exifSegment = Buffer.from([
+    0xff, 0xe1, 0x00, 0x12, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+    0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00,
+  ]);
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    exifSegment,
+    Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]),
+    Buffer.from([0x11, 0x22]),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+}
+
 // 'gone.png' is listed but its file is missing, like a banner removed between listing and serving
 const banners = {
   list: () => [{ name: 'tree.png', path: bannerPath, size: 100 }],
@@ -28,6 +42,12 @@ const banners = {
 const mockPersistence = {
   getArchivedResult: (code, token) => {
     if (code === 'TEST-123' && token === 'valid-token') return { text: 'Archived gift text' };
+    return null;
+  },
+  getArchivedImage: (code, token, which) => {
+    if (code === 'TEST-123' && token === 'valid-token' && which === 'received') {
+      return { type: 'image/jpeg', bytes: Buffer.from([0xff, 0xd8, 0xff, 0xd9]) };
+    }
     return null;
   },
 };
@@ -185,6 +205,42 @@ describe('http', () => {
     await new Promise((resolve) => noPersistServer.close(resolve));
   });
 
+  it('GET /api/sessions/:code/result/image returns archived image', async () => {
+    const res = await fetch(`${base}/api/sessions/TEST-123/result/image?which=received`, { headers: { 'X-Santa-Token': 'valid-token' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/jpeg');
+    const bytes = Buffer.from(await res.arrayBuffer());
+    assert.deepEqual(bytes, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  });
+
+  it('GET /api/sessions/:code/result/image returns 404 when none found', async () => {
+    const res = await fetch(`${base}/api/sessions/TEST-123/result/image?which=received&token=invalid-token`);
+    await expectError(res, 404, 'NOT_FOUND');
+  });
+
+  it('GET /api/sessions/:code/result/image returns 404 when persistence is null', async () => {
+    const noPersistStore = createStore();
+    const noPersistServer = http.createServer(createHttpApp({
+      store: noPersistStore,
+      publicDir,
+      log: silentLog,
+      banners,
+      persistence: null,
+      canHostFrom: () => true,
+    }));
+    await new Promise((resolve) => noPersistServer.listen(0, '127.0.0.1', resolve));
+    const noPersistBase = `http://127.0.0.1:${noPersistServer.address().port}`;
+    const res = await fetch(`${noPersistBase}/api/sessions/TEST-123/result/image?which=received&token=valid-token`);
+    await expectError(res, 404, 'NOT_FOUND');
+    noPersistStore.dispose();
+    await new Promise((resolve) => noPersistServer.close(resolve));
+  });
+
+  it('GET /api/sessions/:code/result/image defaults to received when which is invalid', async () => {
+    const res = await fetch(`${base}/api/sessions/TEST-123/result/image?which=invalid`, { headers: { 'X-Santa-Token': 'valid-token' } });
+    assert.equal(res.status, 200);
+  });
+
   it('unknown /api path returns 404 JSON', async () => {
     const res = await fetch(`${base}/api/unknown-endpoint`);
     await expectError(res, 404, 'NOT_FOUND');
@@ -339,6 +395,280 @@ describe('createClientAddress', () => {
 
   it('a null address can never host, even with loopback allowed', () => {
     assert.equal(createHostGate([])(null), false);
+  });
+});
+
+describe('http - gift images', () => {
+  let server, base, store;
+
+  before(async () => {
+    store = createStore();
+    server = http.createServer(createHttpApp({
+      store,
+      publicDir,
+      log: silentLog,
+      banners,
+      canHostFrom: () => true,
+    }));
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${server.address().port}`;
+  });
+
+  beforeEach(() => store.dispose());
+
+  after(async () => {
+    store.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const post = async (path, body) => {
+    const res = await fetch(base + path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  async function setupDrawnSession() {
+    const created = await post('/api/sessions', createBody());
+    const { code, hostToken } = created.body;
+    const p1 = await post(`/api/sessions/${code}/join`, person('Alice'));
+    const p2 = await post(`/api/sessions/${code}/join`, person('Bob'));
+    store.draw(code, hostToken, Date.now() + 86_400_000);
+    return { code, hostToken, p1: p1.body, p2: p2.body };
+  }
+
+  it('PUT /api/sessions/:code/gift-image uploads an image successfully', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    const jpeg = createTestJpeg();
+    const res = await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: jpeg,
+    });
+    assert.equal(res.status, 204);
+    const stripped = store.exportSession(code).gifts.find((g) => g.giverId === p1.participantId).image.bytes;
+    assert.ok(!stripped.includes(0xe1));
+  });
+
+  it('PUT /api/sessions/:code/gift-image returns 415 for unsupported image type', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    const res = await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/gif' },
+      body: Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]),
+    });
+    assert.equal(res.status, 415);
+    const body = await res.json();
+    assert.equal(body.error, 'UNSUPPORTED_IMAGE');
+  });
+
+  it('PUT /api/sessions/:code/gift-image returns 415 for bad image bytes', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    const res = await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: Buffer.from([0x00, 0x01, 0x02]),
+    });
+    assert.equal(res.status, 415);
+    const body = await res.json();
+    assert.equal(body.error, 'UNSUPPORTED_IMAGE');
+  });
+
+  it('PUT /api/sessions/:code/gift-image returns 413 for image over 5 MB', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    const largeImage = Buffer.alloc(6 * 1024 * 1024);
+    const res = await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: largeImage,
+    });
+    assert.equal(res.status, 413);
+    const body = await res.json();
+    assert.equal(body.error, 'IMAGE_TOO_LARGE');
+  });
+
+  it('PUT /api/sessions/:code/gift-image returns 403 without token', async () => {
+    const { code } = await setupDrawnSession();
+    const res = await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.equal(body.error, 'FORBIDDEN');
+  });
+
+  it('PUT /api/sessions/:code/gift-image returns 409 outside writing stage', async () => {
+    const created = await post('/api/sessions', createBody());
+    const { code } = created.body;
+    const p1 = await post(`/api/sessions/${code}/join`, person('Alice'));
+    const res = await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.body.token, 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.error, 'WRONG_STAGE');
+  });
+
+  it('PUT /api/sessions/:code/gift-image returns 404 for unknown session', async () => {
+    const res = await fetch(`${base}/api/sessions/UNKNOWN-999/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': 'some-token', 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    assert.equal(res.status, 404);
+    const body = await res.json();
+    assert.equal(body.error, 'NOT_FOUND');
+  });
+
+  it('PUT /api/sessions/:code/gift-image returns 400 for bad code shape', async () => {
+    const res = await fetch(`${base}/api/sessions/not-a-code/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': 'some-token', 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.error, 'INVALID_INPUT');
+  });
+
+  it('DELETE /api/sessions/:code/gift-image removes the image', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    store.writeGift(code, p1.token, 'some text');
+    await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    const res = await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'DELETE',
+      headers: { 'X-Santa-Token': p1.token },
+    });
+    assert.equal(res.status, 204);
+    const gift = store.exportSession(code).gifts.find((g) => g.giverId === p1.participantId);
+    assert.equal(gift.image, null);
+  });
+
+  it('DELETE /api/sessions/:code/gift-image returns 400 when it would leave the gift empty', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    const res = await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'DELETE',
+      headers: { 'X-Santa-Token': p1.token },
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.error, 'GIFT_EMPTY');
+  });
+
+  it('GET /api/sessions/:code/gifts/:giftId/image returns image for giver', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    const gift = store.exportSession(code).gifts.find((g) => g.giverId === p1.participantId);
+    const res = await fetch(`${base}/api/sessions/${code}/gifts/${gift.id}/image`, {
+      headers: { 'X-Santa-Token': p1.token },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/jpeg');
+    assert.equal(res.headers.get('content-disposition'), 'inline');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const bytes = Buffer.from(await res.arrayBuffer());
+    assert.ok(bytes.length > 0);
+    assert.ok(!bytes.includes(0xe1));
+  });
+
+  it('GET /api/sessions/:code/gifts/:giftId/image returns 403 for unauthorized participant', async () => {
+    const { code, p1, p2 } = await setupDrawnSession();
+    await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    const gift = store.exportSession(code).gifts.find((g) => g.giverId === p1.participantId);
+    const res = await fetch(`${base}/api/sessions/${code}/gifts/${gift.id}/image`, {
+      headers: { 'X-Santa-Token': p2.token },
+    });
+    assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.equal(body.error, 'FORBIDDEN');
+  });
+
+  it('GET /api/sessions/:code/gifts/:giftId/image returns image for host after unwrap', async () => {
+    const { code, hostToken, p1, p2 } = await setupDrawnSession();
+    store.writeGift(code, p1.token, 'gift text');
+    store.writeGift(code, p2.token, 'gift text 2');
+    await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    const gift = store.exportSession(code).gifts.find((g) => g.giverId === p1.participantId);
+    store.writeGift(code, hostToken, 'host gift');
+    store.openPresents(code, hostToken);
+    store.unwrapGift(code, hostToken, gift.id);
+    const res = await fetch(`${base}/api/sessions/${code}/gifts/${gift.id}/image`, {
+      headers: { 'X-Santa-Token': hostToken },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/jpeg');
+  });
+
+  it('GET /api/sessions/:code/gifts/:giftId/image returns image for receiver after delivery and claim', async () => {
+    const { code, hostToken, p1, p2 } = await setupDrawnSession();
+    const receiverId = store.exportSession(code).participants.find((p) => p.id === p1.participantId).assignedTo;
+    const receiverToken = store.exportSession(code).participants.find((p) => p.id === receiverId).token;
+    await fetch(`${base}/api/sessions/${code}/gift-image`, {
+      method: 'PUT',
+      headers: { 'X-Santa-Token': p1.token, 'Content-Type': 'image/jpeg' },
+      body: createTestJpeg(),
+    });
+    const gift = store.exportSession(code).gifts.find((g) => g.giverId === p1.participantId);
+    store.writeGift(code, p1.token, 'gift text');
+    store.writeGift(code, p2.token, 'gift text 2');
+    store.writeGift(code, hostToken, 'host gift');
+    store.openPresents(code, hostToken);
+    store.board(code).forEach((box) => store.unwrapGift(code, hostToken, box.id));
+    store.deliver(code, hostToken);
+    store.claimGift(code, receiverToken);
+    const res = await fetch(`${base}/api/sessions/${code}/gifts/${gift.id}/image`, {
+      headers: { 'X-Santa-Token': receiverToken },
+    });
+    assert.equal(res.status, 200);
+  });
+
+  it('GET /api/sessions/:code/gifts/:giftId/image returns 404 for unknown gift', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    const res = await fetch(`${base}/api/sessions/${code}/gifts/unknown-id/image`, {
+      headers: { 'X-Santa-Token': p1.token },
+    });
+    assert.equal(res.status, 404);
+    const body = await res.json();
+    assert.equal(body.error, 'UNKNOWN_GIFT');
+  });
+
+  it('GET /api/sessions/:code/gifts/:giftId/image returns 404 for gift without photo', async () => {
+    const { code, p1 } = await setupDrawnSession();
+    store.writeGift(code, p1.token, 'text only gift');
+    const gift = store.exportSession(code).gifts.find((g) => g.giverId === p1.participantId);
+    const res = await fetch(`${base}/api/sessions/${code}/gifts/${gift.id}/image`, {
+      headers: { 'X-Santa-Token': p1.token },
+    });
+    assert.equal(res.status, 404);
+    const body = await res.json();
+    assert.equal(body.error, 'NOT_FOUND');
   });
 });
 

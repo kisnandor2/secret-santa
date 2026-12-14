@@ -5,11 +5,24 @@ import { DatabaseSync } from 'node:sqlite';
 import { tokenEquals } from './codes.js';
 
 // 0 was the open-join build and 1 the invite-only build: other layouts, refused rather than migrated
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 // version -> the statements that lift it one step; applied in order, in one transaction
 const UPGRADES = Object.freeze({
   2: 'ALTER TABLE sessions ADD COLUMN deadline INTEGER; ALTER TABLE sessions_archive ADD COLUMN deadline INTEGER;',
+  // a gift may now be a photo alone: its text becomes optional, which sqlite only allows by rebuilding the table
+  3: `
+    CREATE TABLE gifts_v4 (code TEXT NOT NULL, giver_id TEXT NOT NULL, id TEXT NOT NULL, text TEXT,
+      opened INTEGER NOT NULL, PRIMARY KEY (code, giver_id));
+    INSERT INTO gifts_v4 SELECT code, giver_id, id, text, opened FROM gifts;
+    DROP TABLE gifts;
+    ALTER TABLE gifts_v4 RENAME TO gifts;
+    CREATE TABLE gifts_archive_v4 (archive_id INTEGER NOT NULL, giver_id TEXT NOT NULL, id TEXT NOT NULL, text TEXT,
+      opened INTEGER NOT NULL, PRIMARY KEY (archive_id, giver_id));
+    INSERT INTO gifts_archive_v4 SELECT archive_id, giver_id, id, text, opened FROM gifts_archive;
+    DROP TABLE gifts_archive;
+    ALTER TABLE gifts_archive_v4 RENAME TO gifts_archive;
+  `,
 });
 
 const SCHEMA = `
@@ -42,7 +55,7 @@ const SCHEMA = `
     code TEXT NOT NULL,
     giver_id TEXT NOT NULL,
     id TEXT NOT NULL,
-    text TEXT NOT NULL,
+    text TEXT,
     opened INTEGER NOT NULL,
     PRIMARY KEY (code, giver_id)
   );
@@ -81,8 +94,26 @@ const SCHEMA = `
     archive_id INTEGER NOT NULL,
     giver_id TEXT NOT NULL,
     id TEXT NOT NULL,
-    text TEXT NOT NULL,
+    text TEXT,
     opened INTEGER NOT NULL,
+    PRIMARY KEY (archive_id, giver_id)
+  );
+
+  -- photos live apart from the gift rows, which are rewritten on every change; a photo only when it changes
+  CREATE TABLE IF NOT EXISTS gift_images (
+    code TEXT NOT NULL,
+    giver_id TEXT NOT NULL,
+    image_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (code, giver_id)
+  );
+  CREATE TABLE IF NOT EXISTS gift_images_archive (
+    archive_id INTEGER NOT NULL,
+    giver_id TEXT NOT NULL,
+    image_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    bytes BLOB NOT NULL,
     PRIMARY KEY (archive_id, giver_id)
   );
 `;
@@ -99,7 +130,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
   try {
     let { user_version: version } = db.prepare('PRAGMA user_version').get();
     const hasSessions = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
-    if (hasSessions && version !== SCHEMA_VERSION && !UPGRADES[version]) {
+    if (hasSessions && version !== SCHEMA_VERSION && !Object.hasOwn(UPGRADES, version)) {
       throw new Error(`it was written by an older version of the app (schema ${version}). Move it away before starting.`);
     }
     db.exec('BEGIN');
@@ -158,7 +189,20 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
   const selectArchiveParticipants = db.prepare('SELECT * FROM participants_archive WHERE archive_id = ?');
   const selectArchiveGift = db.prepare('SELECT * FROM gifts_archive WHERE archive_id = ? AND giver_id = ?');
 
-  function persistSession(code) {
+  const upsertImage = db.prepare(`
+    INSERT INTO gift_images (code, giver_id, image_id, type, bytes) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(code, giver_id) DO UPDATE SET image_id = excluded.image_id, type = excluded.type, bytes = excluded.bytes
+  `);
+  const deleteImage = db.prepare('DELETE FROM gift_images WHERE code = ? AND giver_id = ?');
+  const deleteImagesForCode = db.prepare('DELETE FROM gift_images WHERE code = ?');
+  const selectImages = db.prepare('SELECT * FROM gift_images WHERE code = ?');
+  const insertArchiveImage = db.prepare(`
+    INSERT INTO gift_images_archive (archive_id, giver_id, image_id, type, bytes) VALUES (?, ?, ?, ?, ?)
+  `);
+  const selectArchiveImage = db.prepare('SELECT * FROM gift_images_archive WHERE archive_id = ? AND giver_id = ?');
+
+  // photoOf: the giver whose photo changed with this event, if any; their photo row is written in the same transaction
+  function persistSession(code, { photoOf = null } = {}) {
     const snap = store.exportSession(code);
     if (!snap) return;
     const claimed = new Set(snap.claimed);
@@ -173,6 +217,11 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
           p.isHost ? 1 : 0, p.assignedTo, claimed.has(p.id) ? 1 : 0);
       });
       for (const g of snap.gifts) insertGift.run(snap.code, g.giverId, g.id, g.text, g.opened ? 1 : 0);
+      if (photoOf !== null) {
+        const image = snap.gifts.find((g) => g.giverId === photoOf)?.image;
+        if (image) upsertImage.run(snap.code, photoOf, image.id, image.type, image.bytes);
+        else deleteImage.run(snap.code, photoOf);
+      }
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -195,9 +244,13 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
         for (const g of selectGifts.all(code)) {
           insertArchiveGift.run(lastInsertRowid, g.giver_id, g.id, g.text, g.opened);
         }
+        for (const i of selectImages.all(code)) {
+          insertArchiveImage.run(lastInsertRowid, i.giver_id, i.image_id, i.type, i.bytes);
+        }
       }
       deleteParticipantsForCode.run(code);
       deleteGiftsForCode.run(code);
+      deleteImagesForCode.run(code);
       deleteSession.run(code);
       db.exec('COMMIT');
     } catch (err) {
@@ -206,37 +259,56 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     }
   }
 
-  // One token -> one result, never a list. Finds the archived session (there may be several over time, since codes
-  // get reused) whose participants include this token, then that person's match and the gift their giver wrote
-  // them (text: null when none was written).
-  function getArchivedResult(code, token) {
+  // The archived session (there may be several over time, since codes get reused) where this token took part:
+  // the person, their match, and the giver who wrote for them. Null when the token is unknown or never drawn.
+  function archivedSelf(code, token) {
     if (typeof token !== 'string') return null;
     for (const session of selectArchiveSessionsByCode.all(code)) {
       const participants = selectArchiveParticipants.all(session.archive_id);
       const me = participants.find((p) => tokenEquals(token, p.token));
       if (!me) continue;
-      // your own match is the result; nothing to show if the draw never happened
       const match = participants.find((p) => p.id === me.assigned_to);
       if (!match) return null;
-      // and the gift your Santa wrote you, if the gift stages got that far
-      const giver = participants.find((p) => p.assigned_to === me.id);
-      const gift = giver ? selectArchiveGift.get(session.archive_id, giver.id) : undefined;
-      // plus the one you wrote for your match
-      const sent = selectArchiveGift.get(session.archive_id, me.id);
-      return {
-        assignedName: match.name, assignedFunFact: match.fun_fact, text: gift?.text ?? null, sent: sent?.text ?? null,
-      };
+      return { archiveId: session.archive_id, me, match, giver: participants.find((p) => p.assigned_to === me.id) };
     }
     return null;
   }
 
+  // One token -> one result, never a list: the match, the gift received and the gift sent, each null when missing.
+  // Photos are only flagged here; getArchivedImage serves them.
+  function getArchivedResult(code, token) {
+    const self = archivedSelf(code, token);
+    if (!self) return null;
+    const { archiveId, me, match, giver } = self;
+    const gift = giver ? selectArchiveGift.get(archiveId, giver.id) : undefined;
+    const sent = selectArchiveGift.get(archiveId, me.id);
+    return {
+      assignedName: match.name,
+      assignedFunFact: match.fun_fact,
+      text: gift?.text ?? null,
+      image: giver ? Boolean(selectArchiveImage.get(archiveId, giver.id)) : false,
+      sent: sent?.text ?? null,
+      sentImage: Boolean(selectArchiveImage.get(archiveId, me.id)),
+    };
+  }
+
+  // which: 'received' for the photo someone gave this token, 'sent' for the one it gave
+  function getArchivedImage(code, token, which) {
+    const self = archivedSelf(code, token);
+    const giverId = which === 'sent' ? self?.me.id : self?.giver?.id;
+    const row = giverId ? selectArchiveImage.get(self.archiveId, giverId) : undefined;
+    return row ? { type: row.type, bytes: Buffer.from(row.bytes) } : null;
+  }
+
   const unsubscribe = store.on((event) => {
     switch (event.type) {
+      case 'gift_written':
+        persistSession(event.code, { photoOf: event.image ? event.participantId : null });
+        break;
       case 'created':
       case 'participants_changed':
       case 'removed':
       case 'drawn':
-      case 'gift_written':
       case 'opened':
       case 'gift_unwrapped':
       case 'delivered':
@@ -253,6 +325,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
   function loadAll() {
     return selectSessions.all().map((row) => {
       const participants = selectParticipants.all(row.code);
+      const images = new Map(selectImages.all(row.code).map((i) => [i.giver_id, { id: i.image_id, type: i.type, bytes: Buffer.from(i.bytes) }]));
       return {
         code: row.code,
         hostToken: row.host_token,
@@ -266,7 +339,9 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
           id: p.id, token: p.token, name: p.name, nameKey: p.name_key,
           funFact: p.fun_fact, isHost: !!p.is_host, assignedTo: p.assigned_to,
         })),
-        gifts: selectGifts.all(row.code).map((g) => ({ giverId: g.giver_id, id: g.id, text: g.text, opened: !!g.opened })),
+        gifts: selectGifts.all(row.code).map((g) => ({
+          giverId: g.giver_id, id: g.id, text: g.text, image: images.get(g.giver_id) ?? null, opened: !!g.opened,
+        })),
         claimed: participants.filter((p) => p.claimed).map((p) => p.id),
       };
     });
@@ -275,6 +350,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
   return {
     loadAll,
     getArchivedResult,
+    getArchivedImage,
     close: () => { unsubscribe(); db.close(); },
   };
 }

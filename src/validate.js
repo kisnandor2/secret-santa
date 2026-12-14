@@ -66,6 +66,19 @@ export function parseGiftText(raw) {
   return parseText(raw, 'Gift', 1, 800, { multiline: true });
 }
 
+const DEADLINE_MAX_MS = 366 * 86_400_000;
+
+/**
+ * When gifts are due, as epoch milliseconds: later than `now` and at most a year ahead.
+ * The browser turns the host's local date and time into the instant, so time zones never reach the server.
+ */
+export function parseDeadline(raw, { now }) {
+  if (!Number.isSafeInteger(raw)) fail('INVALID_INPUT', 'Pick a date and time for the deadline.');
+  if (raw <= now) fail('INVALID_INPUT', 'The deadline must be in the future.');
+  if (raw > now + DEADLINE_MAX_MS) fail('INVALID_INPUT', 'The deadline must be within a year.');
+  return raw;
+}
+
 export function parseJoinBody(body) {
   if (!isPlainObject(body)) fail('INVALID_INPUT', 'Request body must be a JSON object.');
   return { ...parseName(body.name), funFact: parseFunFact(body.funFact) };

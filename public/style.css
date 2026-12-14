@@ -10,6 +10,8 @@
   --red: #c0392b;
   --green: #4caf7a;
   --focus: #ffe08a;
+  --paper: #fffaf3;
+  --ink: #2b1a12;
   --radius: 14px;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
@@ -225,6 +227,123 @@ input::placeholder { color: rgba(251, 243, 228, 0.4); }
 .reveal-name { margin: 6px 0; font-size: 2rem; font-weight: 800; color: var(--gold); overflow-wrap: anywhere; }
 .reveal-fact { margin: 0; overflow-wrap: anywhere; }
 
+/* Event header */
+.banner { display: block; width: 100%; max-height: 180px; object-fit: cover; border-radius: var(--radius); margin-bottom: 8px; }
+select {
+  width: 100%; min-height: 48px; padding: 10px 14px;
+  font: inherit; color: var(--text); background: rgba(0, 0, 0, 0.3);
+  border: 2px solid rgba(255, 244, 224, 0.25); border-radius: var(--radius);
+}
+input[type="datetime-local"] {
+  width: 100%; min-height: 48px; padding: 10px 14px;
+  font: inherit; color: var(--text); background: rgba(0, 0, 0, 0.3); color-scheme: dark;
+  border: 2px solid rgba(255, 244, 224, 0.25); border-radius: var(--radius);
+}
+.part-title { margin: 0; font-size: 1.1rem; color: var(--gold); text-align: center; }
+.host-part { padding-top: 8px; border-top: 1px solid rgba(255, 244, 224, 0.15); }
+.chip {
+  padding: 2px 10px; font-size: 0.8rem; font-weight: 600; border-radius: 999px;
+  border: 1px solid var(--muted); color: var(--muted); white-space: nowrap;
+}
+.chip.done { border-color: var(--green); color: var(--green); }
+
+/* Deadline */
+.due { margin: 0; text-align: center; color: var(--muted); }
+.due.late { color: var(--gold); font-style: italic; }
+.deadline-row { align-items: center; }
+.deadline-row .due { flex: 2 1 200px; }
+
+/* Gift writer */
+.writer textarea {
+  min-height: 180px; font: 1.05rem/1.5 Georgia, "Times New Roman", serif;
+  background: var(--paper); color: var(--ink); border-color: transparent;
+}
+.writer-foot { align-items: baseline; justify-content: space-between; }
+.writer-foot > * { flex: 0 1 auto; }
+
+/* Board of gift boxes (host) */
+.board-wrap { display: flex; flex-direction: column; gap: 12px; }
+.counter { margin: 0; text-align: center; font-size: 1.1rem; font-weight: 700; color: var(--gold); }
+.board {
+  list-style: none; margin: 0; padding: 18px 4px 8px;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 30px 22px;
+}
+.board-slot { display: flex; justify-content: center; }
+
+/* A gift box: body, lid with bow; opened keeps the box and tips the lid */
+.present {
+  position: relative; display: block; width: 96px; height: 100px; padding: 0;
+  background: none; border: none; color: inherit;
+}
+button.present { cursor: pointer; }
+button.present:disabled { cursor: progress; opacity: 0.7; }
+button.present:hover:not(:disabled) .box { filter: brightness(1.12); }
+.present .box {
+  position: absolute; left: 6px; right: 6px; bottom: 0; height: 64px; border-radius: 7px;
+  background: linear-gradient(135deg, #c42140, #8a1428); box-shadow: 0 6px 12px rgba(0, 0, 0, 0.35);
+}
+.present .box::before, .present .lid::before {
+  content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 9px; margin-left: -4.5px; background: var(--gold);
+}
+.present .lid {
+  position: absolute; left: 2px; right: 2px; top: 22px; height: 17px; border-radius: 5px;
+  background: linear-gradient(135deg, #d62f50, #9b1830); box-shadow: 0 3px 6px rgba(0, 0, 0, 0.3);
+  transform-origin: left center; transition: transform 0.7s cubic-bezier(0.3, 0.7, 0.2, 1);
+}
+.present .bow { position: absolute; left: 50%; top: -14px; width: 40px; height: 26px; transform: translateX(-50%); overflow: visible; }
+.bow-loops { fill: var(--gold); }
+.bow-tails { stroke: var(--gold); stroke-width: 3; stroke-linecap: round; fill: none; }
+.bow-knot { fill: var(--gold-dark); }
+.present.opened .box { background: linear-gradient(180deg, #4a0c18, #1d0307); }
+.present.opened .lid { transform: translate(-4px, -10px) rotate(-12deg); }
+.present.big { width: 180px; height: 170px; }
+.present.big .box { left: 0; right: 0; height: 112px; border-radius: 10px; }
+.present.big .box::before, .present.big .lid::before { width: 16px; margin-left: -8px; }
+.present.big .lid { left: -6px; right: -6px; top: 40px; height: 28px; border-radius: 8px; }
+.present.big .bow { top: -22px; width: 64px; height: 42px; }
+.own-gift { align-items: center; }
+.own-gift.arrive .present { animation: arrive 0.9s cubic-bezier(0.2, 0.9, 0.3, 1.2) both; }
+@keyframes arrive { from { opacity: 0; transform: translateY(-120px) scale(0.4) rotate(-12deg); } to { opacity: 1; transform: none; } }
+
+/* Delivery: board boxes copied into their own layer while they shuffle and fly off */
+.flight { position: fixed; inset: 0; z-index: 40; pointer-events: none; }
+.flight .in-flight { position: fixed; margin: 0; }
+
+/* Gift dialog: the unwrap, then the gift filling the dialog and scrolling inside it */
+.gift-dlg {
+  width: min(94vw, 720px); height: min(88vh, 820px); padding: 0;
+  color: var(--text); background: #1d2a22;
+  border: 2px solid var(--gold); border-radius: 18px; overflow: hidden;
+}
+.gift-dlg[open] { display: flex; }
+.gift-dlg::backdrop { background: rgba(0, 0, 0, 0.65); }
+.gift-dlg-body { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; gap: 14px; padding: 20px; }
+.gift-dlg-title {
+  margin: 0; text-align: center; font-size: 0.85rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--gold);
+}
+.gift-dlg-stage { display: flex; justify-content: center; padding-top: 24px; }
+.gift-dlg-stage:empty { display: none; }
+.paper {
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 28px 26px; border-radius: 14px; background: var(--paper); color: var(--ink);
+  font: italic 1.4rem/1.6 Georgia, "Times New Roman", serif; white-space: pre-wrap; overflow-wrap: anywhere;
+  animation: unfold 0.6s cubic-bezier(0.2, 0.9, 0.3, 1.05);
+}
+.paper.small { flex: none; max-height: 40vh; padding: 16px 18px; font-size: 1.05rem; animation: none; }
+@keyframes unfold { from { opacity: 0; transform: scale(0.94); } to { opacity: 1; transform: none; } }
+body:has(dialog[open]) { overflow: hidden; }
+
+/* Themes: the event's colours replace the defaults */
+[data-theme="frost"] {
+  --bg-1: #0f2238; --bg-2: #24476b; --gold: #bfe3ff; --gold-dark: #6fa8d6; --red: #2a7ab8; --focus: #e2f3ff;
+}
+[data-theme="cabin"] {
+  --bg-1: #2a1c12; --bg-2: #3e2a1e; --gold: #e9b872; --gold-dark: #a8763a; --green: #6aa874;
+}
+[data-theme="minimal"] {
+  --bg-1: #1b1b1b; --bg-2: #2c2c2c; --gold: #f2f2f2; --gold-dark: #9a9a9a; --red: #8a8a8a;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation: none !important;
@@ -232,4 +351,5 @@ input::placeholder { color: rgba(251, 243, 228, 0.4); }
     scroll-behavior: auto !important;
   }
   .reveal.is-open .gift-lid { transform: none; opacity: 0; }
+  .present.opened .lid { transform: translate(-4px, -10px) rotate(-12deg); }
 }

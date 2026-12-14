@@ -9,6 +9,9 @@ import { createPersistence } from '../src/persist.js';
 import { seededRandomInt } from './helpers/rng.js';
 import { person, hostInput } from './helpers/fixtures.js';
 
+// the store trusts its callers on the deadline; any instant will do here
+const DEADLINE = 1000 + 7 * 86_400_000;
+
 describe('persist', () => {
   const fakeLog = () => {
     const calls = { info: [], warn: [], error: [], debug: [] };
@@ -136,7 +139,7 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const db = new DatabaseSync(dbPath);
     const [session] = db.prepare('SELECT * FROM sessions WHERE code = ?').all(code);
@@ -160,7 +163,7 @@ describe('persist', () => {
     const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     const hostParticipant = snap.participants.find((p) => p.id === participantId);
@@ -188,7 +191,7 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -218,7 +221,7 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -248,7 +251,7 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -281,7 +284,7 @@ describe('persist', () => {
     const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -318,7 +321,7 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true, event: { name: 'Party', theme: 'winter', banner: 'snowflake' } }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -358,7 +361,7 @@ describe('persist', () => {
     const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
     const { participantId: bobId } = store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -370,18 +373,16 @@ describe('persist', () => {
 
     store.close(code, hostToken);
 
-    const hostResult = persistence.getArchivedResult(code, hostParticipant.token);
-    assert.ok(hostResult);
-    assert.ok(hostResult.text.startsWith('Gift text for'));
+    // each gift names its receiver: the one you got names you, the one you sent names your match
     const hostMatch = snap.participants.find((p) => p.id === hostParticipant.assignedTo);
-    assert.equal(hostResult.assignedName, hostMatch.name);
-    assert.equal(hostResult.assignedFunFact, hostMatch.funFact);
+    assert.deepEqual(persistence.getArchivedResult(code, hostParticipant.token), {
+      assignedName: hostMatch.name, assignedFunFact: hostMatch.funFact,
+      text: `Gift text for ${hostParticipant.id}`, sent: `Gift text for ${hostParticipant.assignedTo}`,
+    });
 
     const bobResult = persistence.getArchivedResult(code, bobParticipant.token);
-    assert.ok(bobResult);
-    assert.ok(bobResult.text.startsWith('Gift text for'));
-
-    assert.notEqual(hostResult.text, bobResult.text);
+    assert.equal(bobResult.text, `Gift text for ${bobParticipant.id}`);
+    assert.equal(bobResult.sent, `Gift text for ${bobParticipant.assignedTo}`);
     persistence.close();
   });
 
@@ -391,14 +392,14 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true }));
     const { participantId: bobId } = store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
     const snap = store.exportSession(code);
     const bob = snap.participants.find((p) => p.id === bobId);
     const bobMatch = snap.participants.find((p) => p.id === bob.assignedTo);
     store.close(code, hostToken);
 
     assert.deepEqual(persistence.getArchivedResult(code, bob.token),
-      { assignedName: bobMatch.name, assignedFunFact: bobMatch.funFact, text: null });
+      { assignedName: bobMatch.name, assignedFunFact: bobMatch.funFact, text: null, sent: null });
     persistence.close();
   });
 
@@ -422,7 +423,7 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -450,7 +451,7 @@ describe('persist', () => {
     const { code: code1, hostToken: ht1, participantId: pid1 } = store.createSession(hostInput({ participate: true }));
     store.join(code1, person('Bob', 'bf'));
     store.join(code1, person('Cy', 'cf'));
-    store.draw(code1, ht1);
+    store.draw(code1, ht1, DEADLINE);
     const snap1 = store.exportSession(code1);
     for (const p of snap1.participants) {
       store.writeGift(code1, p.token, `First session gift for ${p.id}`);
@@ -465,7 +466,7 @@ describe('persist', () => {
     assert.equal(code2, code1);
     store.join(code2, person('Dee', 'df'));
     store.join(code2, person('Eve', 'ef'));
-    store.draw(code2, ht2);
+    store.draw(code2, ht2, DEADLINE);
     const snap2 = store.exportSession(code2);
     for (const p of snap2.participants) {
       store.writeGift(code2, p.token, `Second session gift for ${p.id}`);
@@ -496,7 +497,7 @@ describe('persist', () => {
     const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -531,7 +532,7 @@ describe('persist', () => {
       const { code, hostToken, participantId } = store.createSession(hostInput({ participate: true }));
       store.join(code, person('Bob', 'bf'));
       store.join(code, person('Cy', 'cf'));
-      store.draw(code, hostToken);
+      store.draw(code, hostToken, DEADLINE);
 
       const snap = store.exportSession(code);
       for (const p of snap.participants) {
@@ -573,7 +574,7 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true, event: { name: 'Party', theme: 'winter', banner: 'snowflake' } }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     for (const p of store.exportSession(code).participants) store.writeGift(code, p.token, `gift from ${p.name}`);
     const snap = store.exportSession(code);
@@ -612,7 +613,7 @@ describe('persist', () => {
     const { code, hostToken } = store1.createSession(hostInput({ participate: true, event: { name: 'Holiday', theme: 'festive', banner: 'tree' } }));
     store1.join(code, person('Alice', 'af'));
     store1.join(code, person('Bob', 'bf'));
-    store1.draw(code, hostToken);
+    store1.draw(code, hostToken, DEADLINE);
 
     const snap1 = store1.exportSession(code);
     for (const p of snap1.participants) {
@@ -692,7 +693,7 @@ describe('persist', () => {
       db2.exec('DROP TABLE gifts');
       db2.close();
 
-      store.draw(code, hostToken);
+      store.draw(code, hostToken, DEADLINE);
 
       const snap = store.exportSession(code);
       for (const p of snap.participants) {
@@ -721,7 +722,7 @@ describe('persist', () => {
     const { code, hostToken } = store.createSession(hostInput({ participate: true }));
     store.join(code, person('Bob', 'bf'));
     store.join(code, person('Cy', 'cf'));
-    store.draw(code, hostToken);
+    store.draw(code, hostToken, DEADLINE);
 
     const snap = store.exportSession(code);
     for (const p of snap.participants) {
@@ -783,6 +784,48 @@ describe('persist', () => {
     );
   });
 
+  it('startup upgrades a schema 2 database in place, keeping its sessions', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store1 = makeStore();
+    const first = createPersistence({ dbPath, store: store1, log: fakeLog(), now: () => 1000 });
+    const { code } = store1.createSession(hostInput({ participate: true }));
+    first.close();
+    // turn the file back into what the previous build wrote: no deadline columns, schema 2
+    const db = new DatabaseSync(dbPath);
+    db.exec('ALTER TABLE sessions DROP COLUMN deadline; ALTER TABLE sessions_archive DROP COLUMN deadline; PRAGMA user_version = 2');
+    db.close();
+
+    const persistence = createPersistence({ dbPath, store: makeStore(), log: fakeLog(), now: () => 1000 });
+    const [session] = persistence.loadAll();
+    assert.equal(session.code, code);
+    assert.equal(session.deadline, null);
+    persistence.close();
+    const check = new DatabaseSync(dbPath);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 3);
+    check.close();
+  });
+
+  it('the deadline is mirrored, loaded back and archived', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken, DEADLINE);
+    store.setDeadline(code, hostToken, DEADLINE + 60_000);
+    assert.equal(persistence.loadAll()[0].deadline, DEADLINE + 60_000);
+    store.close(code, hostToken);
+    persistence.close();
+    const db = new DatabaseSync(dbPath);
+    assert.equal(db.prepare('SELECT deadline FROM sessions_archive').get().deadline, DEADLINE + 60_000);
+    db.close();
+  });
+
   it('startup refuses a database from the open-join build (schema 0)', (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -830,7 +873,7 @@ describe('persist', () => {
 
       const db = new DatabaseSync(dbPath);
       const { user_version } = db.prepare('PRAGMA user_version').get();
-      assert.equal(user_version, 2);
+      assert.equal(user_version, 3);
 
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
       const tableNames = tables.map((t) => t.name);

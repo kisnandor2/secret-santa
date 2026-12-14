@@ -7,9 +7,12 @@ accounts and no email. Sessions are persisted to SQLite so they survive a restar
   takes part in the draw too. Tick "I do NOT participate" to only organise.
 - **Participants** join with a name and a fun fact (anyone with the session code
   can join).
-- The host clicks **Draw**. Each giver writes a text gift (1–800 characters) for
-  their match. The host opens the presents one by one, then delivers them. Each
-  receiver opens their own gift.
+- The host clicks **Draw** and sets a deadline for the gifts. Each giver writes a
+  text gift (1–800 characters) for their match and can change it until the
+  presents are opened. Late gifts are accepted, with a raised eyebrow.
+- Only the host sees the presents: one wrapped box per gift, and how many are
+  still missing. The host opens them one by one, then delivers them. Each
+  receiver opens their own gift, and nobody else ever sees it.
 - Everyone is placed in one random circle, so nobody draws themselves and no two
   people draw each other.
 - Sessions never expire. Only the host ends a session.
@@ -158,9 +161,6 @@ node --test test/store.test.js     # run one file
 npm run test:e2e                   # browser tests (Playwright; needs Chromium or Chrome)
 docker build --target test .       # run the test suite inside Docker
 ```
-
-The browser tests are currently out of date until the client is updated for the
-gift stages.
 
 Design and technical details are in [`plan.md`](plan.md) and
 [`plan-impl.md`](plan-impl.md).

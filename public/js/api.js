@@ -55,3 +55,16 @@ export async function getCapabilities() {
     return { canHost: true };
   }
 }
+
+// Themes and banners the create form can offer. Never throws: without an answer the
+// form simply shows no pickers, and a session without decorations is a fine session.
+export async function getDecorations() {
+  try {
+    const res = await fetch('/api/decorations');
+    if (!res.ok) return null;
+    const data = await res.json();
+    return { themes: Array.isArray(data?.themes) ? data.themes : [], banners: Array.isArray(data?.banners) ? data.banners : [] };
+  } catch {
+    return null;
+  }
+}

@@ -47,12 +47,15 @@ the event.
    - Computes the assignment (see Draw algorithm).
    - Each participant learns only their own match: a name and fun fact. The
      server never sends the host the full mapping.
-6. **Gift writing** (drawn stage): each giver writes a text gift (1–800 characters)
-   for their match. They may rewrite it until the host opens the presents. The
-   host sees one wrapped box per submitted gift and a counter of gifts still
-   expected (or "All in").
+6. **Gift writing** (drawn stage): the host sets a deadline when drawing, and may
+   move it later. Each giver writes a text gift (1–800 characters) for their match
+   and may rewrite it until the host opens the presents. Gifts after the deadline
+   are still accepted; the page teases the latecomer. The host sees one wrapped box
+   per submitted gift and a counter of gifts still expected (or "All in").
+   Participants never see other people's gifts or how many are in.
 7. **Opening presents** (opened stage): the host opens the presents one by one.
-   Each box unwraps to show its text. The board order is shuffled once at opening.
+   Each box unwraps to show its text, on the host's screen only. The board order is
+   shuffled once at opening.
 8. **Delivery** (delivered stage): every gift has been opened. Each receiver sees
    one wrapped gift of their own and opens it themselves. The host sees each
    participant as waiting or opened.

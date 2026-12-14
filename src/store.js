@@ -64,7 +64,7 @@ export function createStore({
     const hostToken = genToken();
     const s = {
       code, hostToken, hostParticipantId: null, createdAt: now(), event: { ...event },
-      state: 'waiting', participants: new Map(), gifts: new Map(), boardOrder: [], claimed: new Set(),
+      state: 'waiting', deadline: null, participants: new Map(), gifts: new Map(), boardOrder: [], claimed: new Set(),
     };
     // A participating host's participant token is the hostToken.
     if (participate) s.hostParticipantId = addParticipant(s, { name, nameKey, funFact }, true, hostToken);
@@ -104,7 +104,8 @@ export function createStore({
     emit({ type: 'participants_changed', code });
   }
 
-  function draw(code, token) {
+  // deadline: epoch ms, already validated; gifts are still accepted after it, it only tells people when
+  function draw(code, token, deadline) {
     const s = getSession(code);
     requireHost(s, token);
     if (s.state !== 'waiting') fail('ALREADY_DRAWN');
@@ -113,6 +114,7 @@ export function createStore({
     // and this assignment. Node runs one handler at a time, so a second draw
     // request is serialized behind this one and rejected with ALREADY_DRAWN.
     s.state = 'drawn';
+    s.deadline = deadline;
     const pairs = assign([...s.participants.keys()], randomInt);
     for (const [giver, receiver] of pairs) s.participants.get(giver).assignedTo = receiver;
     emit({ type: 'drawn', code });
@@ -126,7 +128,7 @@ export function createStore({
     if (s.state !== 'drawn') fail('WRONG_STAGE');
     const existing = s.gifts.get(me.id);
     s.gifts.set(me.id, { id: existing?.id ?? genId(), text, opened: false });
-    emit({ type: 'gift_written', code });
+    emit({ type: 'gift_written', code, participantId: me.id });
   }
 
   function openPresents(code, token) {
@@ -200,6 +202,25 @@ export function createStore({
     return { claimed, text: claimed ? giftFor(s, participantId) : null };
   }
 
+  // the giver keeps seeing their own words in every later stage; null until they write
+  function sentGift(code, participantId) {
+    return getSession(code).gifts.get(participantId)?.text ?? null;
+  }
+
+  function setDeadline(code, token, deadline) {
+    const s = getSession(code);
+    requireHost(s, token);
+    if (s.state !== 'drawn') fail('WRONG_STAGE');
+    s.deadline = deadline;
+    emit({ type: 'deadline_changed', code });
+  }
+
+  // what every member may know about where the session is; gifts and counts stay with the host
+  function stageOf(code) {
+    const s = getSession(code);
+    return { state: s.state, deadline: s.deadline };
+  }
+
   function eventOf(code) {
     return { ...getSession(code).event };
   }
@@ -246,7 +267,7 @@ export function createStore({
     if (!s) return null;
     return {
       code: s.code, hostToken: s.hostToken, hostParticipantId: s.hostParticipantId,
-      createdAt: s.createdAt, state: s.state, event: { ...s.event },
+      createdAt: s.createdAt, state: s.state, deadline: s.deadline, event: { ...s.event },
       participants: [...s.participants.values()].map((p) => ({ ...p })),
       gifts: [...s.gifts].map(([giverId, g]) => ({ giverId, id: g.id, text: g.text, opened: g.opened })),
       boardOrder: [...s.boardOrder],
@@ -260,7 +281,7 @@ export function createStore({
       const gifts = new Map(data.gifts.map((g) => [g.giverId, { id: g.id, text: g.text, opened: g.opened }]));
       sessions.set(data.code, {
         code: data.code, hostToken: data.hostToken, hostParticipantId: data.hostParticipantId,
-        createdAt: data.createdAt, state: data.state, event: { ...data.event },
+        createdAt: data.createdAt, state: data.state, deadline: data.deadline, event: { ...data.event },
         participants, gifts, boardOrder: [...data.boardOrder], claimed: new Set(data.claimed),
       });
     }
@@ -269,7 +290,8 @@ export function createStore({
 
   return {
     createSession, join, authenticate, removeParticipant, draw, writeGift, openPresents, unwrapGift,
-    deliver, claimGift, close, matchFor, ownGift, eventOf, hostView, board, participantName,
+    deliver, claimGift, close, setDeadline, matchFor, ownGift, sentGift, stageOf, eventOf, hostView, board,
+    participantName,
     on, size: () => sessions.size, dispose, exportSession, restoreSessions,
   };
 }

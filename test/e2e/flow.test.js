@@ -8,6 +8,7 @@ import { chromium } from 'playwright';
 import { startTestServer } from '../helpers/server.js';
 
 const XSS_NAME = '<img src=x onerror=window.__xss=1>';
+const DAY = 86_400_000;
 let server;
 let browser;
 let dbDir;
@@ -62,10 +63,14 @@ async function newPerson(label) {
   return { label, context, page, errors };
 }
 
-async function hostCreate(host, { participate = true, name = 'Hosty', fact = 'I love tinsel' } = {}) {
+// the open <dialog>: the page keeps several, only one is showing at a time
+const openDialog = (page) => page.locator('dialog[open]');
+
+async function hostCreate(host, { participate = true, name = 'Hosty', fact = 'I love tinsel', eventName = null } = {}) {
   const { page } = host;
   await page.goto(server.base + '/');
   await page.getByRole('button', { name: 'I am the HOST' }).click();
+  if (eventName) await page.locator('#hc-event').fill(eventName);
   if (participate) {
     await page.locator('#hc-name').fill(name);
     await page.locator('#hc-fact').fill(fact);
@@ -92,34 +97,36 @@ async function join(person, code, name, fact) {
   assert.ok((await page.locator('.view-waiting').textContent()).includes('Waiting for the host'));
 }
 
-async function hostDraw(host, expectedCount) {
+/** Draw with the deadline the dialog suggests, or `deadline` (a local "YYYY-MM-DDTHH:mm"). */
+async function hostDraw(host, expectedCount, { deadline = null } = {}) {
   const { page } = host;
   await page.getByText(`${expectedCount} people joined`).waitFor();
   const drawBtn = page.getByRole('button', { name: 'Draw!', exact: true });
-  await drawBtn.waitFor();
   await page.waitForFunction(() => {
     const b = [...document.querySelectorAll('button')].find((x) => x.textContent === 'Draw!');
     return b && !b.disabled;
   });
   await drawBtn.click();
-  const dlg = page.locator('dialog.dlg');
-  await dlg.waitFor({ state: 'visible' });
+  const dlg = openDialog(page);
+  await dlg.getByText(`Draw for ${expectedCount} people?`).waitFor();
+  assert.notEqual(await dlg.locator('#dl-when').inputValue(), '', 'a deadline is suggested');
+  if (deadline) await dlg.locator('#dl-when').fill(deadline);
   await dlg.getByRole('button', { name: 'Draw', exact: true }).click();
   await page.getByText('Draw complete').waitFor();
 }
 
-/** Click the gift, return the assigned name. */
-async function openGift(person) {
+/** Tap the match box on the participant view; returns the assigned name. */
+async function openMatch(person) {
   const { page } = person;
-  const gift = page.locator('.view-reveal .gift');
-  await gift.waitFor();
-  assert.equal(await page.locator('.view-reveal .reveal-result').isVisible(), false, 'box starts closed');
-  await gift.click({ force: true }); // gift wobbles forever, so Playwright never sees it as "stable"
-  const nameEl = page.locator('.view-reveal .reveal-name');
+  const box = page.locator('.view-participant .gift');
+  await box.waitFor();
+  assert.equal(await page.locator('.view-participant .reveal-result').isVisible(), false, 'box starts closed');
+  await box.click({ force: true }); // the box wobbles forever, so Playwright never sees it as "stable"
+  const nameEl = page.locator('.view-participant .reveal-name');
   await nameEl.waitFor({ state: 'visible' });
-  // Confetti (vendored global) draws onto a canvas it appends to <body>.
+  // confetti (vendored global) draws onto a canvas it appends to <body>
   await page.locator('body > canvas').first().waitFor({ state: 'attached', timeout: 3000 });
-  return (await nameEl.textContent());
+  return nameEl.textContent();
 }
 
 async function revealHost(host) {
@@ -132,6 +139,22 @@ async function revealHost(host) {
   return nameEl.textContent();
 }
 
+async function writeGift(page, text) {
+  await page.locator('#gift-text').fill(text);
+  await page.getByRole('button', { name: 'Save gift' }).click();
+  await page.getByText('Saved. You can change it until the presents are opened.').waitFor();
+}
+
+/** Wait for the gift dialog to show its text, then close it with a click outside. */
+async function readDialog(page) {
+  const paper = openDialog(page).locator('.paper');
+  await paper.waitFor({ state: 'visible' });
+  const text = await paper.textContent();
+  await page.mouse.click(3, 3);
+  await openDialog(page).waitFor({ state: 'detached' });
+  return text;
+}
+
 async function assertClean(people) {
   for (const p of people) {
     assert.equal(await p.page.evaluate(() => window.__xss), undefined, `${p.label}: window.__xss undefined`);
@@ -139,7 +162,14 @@ async function assertClean(people) {
   }
 }
 
-test('full flow: host + 3 participants, XSS name, draw, reveal, reload', { timeout: 30000 }, async () => {
+async function endSession(host) {
+  await host.page.getByRole('button', { name: 'End session' }).click();
+  const dlg = openDialog(host.page);
+  await dlg.getByRole('button', { name: 'End session', exact: true }).click();
+  await host.page.getByText('The host ended the session.').waitFor();
+}
+
+test('full flow: host + 3 participants, XSS name, draw, match, reload', { timeout: 30000 }, async () => {
   const host = await newPerson('host');
   const people = [await newPerson('p1'), await newPerson('p2'), await newPerson('p3')];
   const everyone = [host, ...people];
@@ -150,24 +180,21 @@ test('full flow: host + 3 participants, XSS name, draw, reveal, reload', { timeo
   await join(people[1], code, names[2], 'Fact about the sneaky one');
   await join(people[2], code, names[3], 'Fact about Carol');
 
-  // Host list: 4 cards, XSS name as literal text, no <img>.
+  // host list: 4 cards, the XSS name as literal text, no <img>
   const cards = host.page.locator('.view-host .cards .card');
   await host.page.getByText('4 people joined').waitFor();
   assert.equal(await cards.count(), 4);
   const cardNames = await host.page.locator('.cards .card-name').allTextContents();
   assert.deepEqual([...cardNames].sort(), [...names].sort());
-  assert.equal(await host.page.locator('.cards img').count(), 0);
   assert.equal(await host.page.locator('img').count(), 0);
 
   await hostDraw(host, 4);
 
   const assigned = {};
-  for (let i = 0; i < 3; i++) assigned[names[i + 1]] = await openGift(people[i]);
-
-  // Host: not revealed until clicking.
+  for (let i = 0; i < 3; i++) assigned[names[i + 1]] = await openMatch(people[i]);
   assigned[names[0]] = await revealHost(host);
 
-  // One loop, everyone assigned exactly once, nobody gets themselves.
+  // one loop, everyone assigned exactly once, nobody gets themselves
   for (const n of names) assert.notEqual(assigned[n], n, `${n} got themselves`);
   assert.deepEqual(Object.values(assigned).sort(), [...names].sort(), 'each person assigned exactly once');
   let cur = names[0];
@@ -176,18 +203,137 @@ test('full flow: host + 3 participants, XSS name, draw, reveal, reload', { timeo
   assert.equal(cur, names[0], 'cycle returns to the start');
   assert.equal(seen.size, 4, 'single loop covers everyone');
 
-  // Reload a participant: same assignment, no new draw.
+  // a reload keeps the assignment
   await people[0].page.reload();
-  const again = await openGift(people[0]);
-  assert.equal(again, assigned[names[1]]);
+  assert.equal(await openMatch(people[0]), assigned[names[1]]);
 
-  // Reload the XSS-named participant too (name rendered in host list after reload).
   await host.page.reload();
   await host.page.locator('.view-host').waitFor();
   assert.equal(await host.page.locator('.cards .card').count(), 4);
   assert.equal(await host.page.locator('.cards img').count(), 0);
 
   await assertClean(everyone);
+});
+
+test('gift stages: write, all in, open one by one, deliver, each opens their own', { timeout: 60000 }, async () => {
+  const host = await newPerson('host');
+  const people = [await newPerson('p1'), await newPerson('p2'), await newPerson('p3')];
+  const names = ['Ann', 'Ben', 'Cy'];
+
+  const code = await hostCreate(host, { participate: false, eventName: 'Office party' });
+  assert.equal(await host.page.locator('h1').textContent(), 'Office party');
+  for (let i = 0; i < 3; i++) await join(people[i], code, names[i], `fact ${i}`);
+  await hostDraw(host, 3);
+
+  // the board: wrapped boxes as gifts come in, and how many are still missing
+  await host.page.getByText('3 more gifts expected').waitFor();
+  assert.equal(await host.page.getByRole('button', { name: 'Open presents' }).isDisabled(), true);
+
+  const matchOf = {};
+  for (let i = 0; i < 3; i++) {
+    const { page } = people[i];
+    matchOf[names[i]] = await openMatch(people[i]);
+    await page.getByText(/^Due /).waitFor();
+    await writeGift(page, `A poem for ${matchOf[names[i]]}\nwith a second line`);
+    // a participant never sees other people's gifts, wrapped or not
+    assert.equal(await page.locator('.board').count(), 0);
+    assert.equal(await page.locator('.counter').count(), 0);
+  }
+  await host.page.getByText('All in').waitFor();
+  assert.equal(await host.page.locator('.board .present').count(), 3);
+  assert.equal(await host.page.locator('.board .present.opened').count(), 0);
+
+  // a giver can still change their gift, and sees the saved text after a reload
+  await people[0].page.reload();
+  await openMatch(people[0]);
+  assert.equal(await people[0].page.locator('#gift-text').inputValue(), `A poem for ${matchOf.Ann}\nwith a second line`);
+
+  await host.page.getByRole('button', { name: 'Open presents' }).click();
+  await openDialog(host.page).getByRole('button', { name: 'Open presents' }).click();
+  await host.page.getByText('3 still wrapped').waitFor();
+  for (const p of people) await p.page.getByText('The host is opening the presents').waitFor();
+
+  // the host unwraps them one by one; each shows its gift in the dialog
+  const unwrapped = [];
+  for (let left = 3; left > 0; left--) {
+    await host.page.locator('.board button.present:not(.opened)').first().click();
+    unwrapped.push(await readDialog(host.page));
+    await host.page.getByText(left === 1 ? 'All opened' : `${left - 1} still wrapped`).waitFor();
+  }
+  assert.deepEqual(unwrapped.sort(), names.map((n) => `A poem for ${n}\nwith a second line`).sort());
+  for (const p of people) assert.equal(await p.page.locator('dialog[open]').count(), 0, 'participants see no unwrapping');
+
+  await host.page.getByRole('button', { name: 'Deliver presents' }).click();
+  await openDialog(host.page).getByRole('button', { name: 'Deliver' }).click();
+  await host.page.getByText('0 of 3 gifts opened').waitFor();
+
+  // everyone opens their own gift, and gets exactly the one written for them
+  for (let i = 0; i < 3; i++) {
+    const { page } = people[i];
+    await page.getByText('A gift is waiting for you').waitFor();
+    await page.locator('.own-gift button.present').click();
+    assert.equal(await readDialog(page), `A poem for ${names[i]}\nwith a second line`);
+    await page.getByText('Tap it to read it again.').waitFor();
+  }
+  await host.page.getByText('3 of 3 gifts opened').waitFor();
+  assert.equal(await host.page.locator('.chip.done').count(), 3);
+
+  // after the session ends, a reload finds both gifts in the archive
+  await endSession(host);
+  await people[1].page.reload();
+  await people[1].page.getByText('Session ended or not found.').waitFor();
+  await people[1].page.locator('.own-gift button.present').click();
+  assert.equal(await readDialog(people[1].page), `A poem for ${names[1]}\nwith a second line`);
+  await people[1].page.getByText(`The gift you gave ${matchOf.Ben}`).waitFor();
+
+  await assertClean([host, ...people]);
+});
+
+test('a late gift is still accepted, with a raised eyebrow', { timeout: 30000 }, async () => {
+  const host = await newPerson('host');
+  const people = [await newPerson('p1'), await newPerson('p2')];
+  // the latecomer's clock runs fast: a week passes in a moment
+  await people[0].page.clock.install({ time: Date.now() });
+  const code = await hostCreate(host, { name: 'Hosty' });
+  await join(people[0], code, 'Alice', 'a');
+  await join(people[1], code, 'Bob', 'b');
+  await hostDraw(host, 3);
+
+  const { page } = people[0];
+  await openMatch(people[0]);
+  await page.getByText(/^Due /).waitFor();
+  await page.clock.fastForward(8 * DAY);
+  await page.getByText('The elves are tapping their feet.', { exact: false }).waitFor();
+  await page.locator('#gift-text').fill('Better late than never');
+  await page.getByRole('button', { name: 'Save gift' }).click();
+  await page.getByText('Saved. Fashionably late, but saved.').waitFor();
+  await page.getByText('The elves will pretend they did not see the date.', { exact: false }).waitFor();
+  await host.page.getByText('2 more gifts expected').waitFor();
+
+  await assertClean([host, ...people]);
+});
+
+test('the host can move the deadline; everyone sees the new date', { timeout: 30000 }, async () => {
+  const host = await newPerson('host');
+  const people = [await newPerson('p1'), await newPerson('p2')];
+  const code = await hostCreate(host, { name: 'Hosty' });
+  await join(people[0], code, 'Alice', 'a');
+  await join(people[1], code, 'Bob', 'b');
+  await hostDraw(host, 3);
+  await openMatch(people[0]);
+  const before = await people[0].page.locator('.due').textContent();
+
+  await host.page.getByRole('button', { name: 'Change deadline' }).click();
+  const dlg = openDialog(host.page);
+  const later = new Date(Date.now() + 20 * DAY);
+  const pad = (n) => String(n).padStart(2, '0');
+  await dlg.locator('#dl-when').fill(`${later.getFullYear()}-${pad(later.getMonth() + 1)}-${pad(later.getDate())}T09:30`);
+  await dlg.getByRole('button', { name: 'Change deadline' }).click();
+
+  await people[0].page.waitForFunction((old) => document.querySelector('.due')?.textContent !== old, before);
+  assert.match(await people[0].page.locator('.due').textContent(), /^Due .*\(in (20|19|21) days\)\.$/);
+
+  await assertClean([host, ...people]);
 });
 
 test('non-participating host: no reveal button, nobody draws the host', { timeout: 30000 }, async () => {
@@ -203,7 +349,7 @@ test('non-participating host: no reveal button, nobody draws the host', { timeou
   await hostDraw(host, 3);
 
   const assigned = {};
-  for (let i = 0; i < 3; i++) assigned[names[i]] = await openGift(people[i]);
+  for (let i = 0; i < 3; i++) assigned[names[i]] = await openMatch(people[i]);
   for (const n of names) {
     assert.notEqual(assigned[n], n);
     assert.ok(names.includes(assigned[n]), `${n} was assigned a non-participant: ${assigned[n]}`);
@@ -240,7 +386,7 @@ test('reopening the share link after the tab was dropped offers to continue', { 
   const code = await hostCreate(host, { name: 'Hosty' });
   await join(alice, code, 'Alice', 'a');
 
-  // A new tab in the same browser: sessionStorage is empty, localStorage still remembers Alice.
+  // a new tab in the same browser: sessionStorage is empty, localStorage still remembers Alice
   await alice.page.close();
   const page = await alice.context.newPage();
   page.setDefaultTimeout(8000);
@@ -257,26 +403,18 @@ test('reopening the share link after the tab was dropped offers to continue', { 
   await assertClean([host, alice]);
 });
 
-async function endSession(host) {
-  await host.page.getByRole('button', { name: 'End session' }).click();
-  const dlg = host.page.locator('dialog.dlg');
-  await dlg.waitFor({ state: 'visible' });
-  await dlg.getByRole('button', { name: 'End session', exact: true }).click();
-  await host.page.getByText('The host ended the session.').waitFor();
-}
-
-/** Open the gift on the archived-result view and return the assigned name. */
-async function openArchivedGift(person) {
+/** Open the match box on the archived-result view and return the assigned name. */
+async function openArchivedMatch(person) {
   const { page } = person;
-  const gift = page.locator('.view-reveal .gift');
-  await gift.waitFor();
-  await gift.click({ force: true });
+  const box = page.locator('.view-reveal .gift');
+  await box.waitFor();
+  await box.click({ force: true });
   const nameEl = page.locator('.view-reveal .reveal-name');
   await nameEl.waitFor({ state: 'visible' });
   return nameEl.textContent();
 }
 
-test('closed session: a participant still on the reveal view keeps their open gift', { timeout: 30000 }, async () => {
+test('closed session: a participant still on the page keeps their open match', { timeout: 30000 }, async () => {
   const host = await newPerson('host');
   const people = [await newPerson('p1'), await newPerson('p2')];
   const code = await hostCreate(host, { name: 'Hosty' });
@@ -284,12 +422,11 @@ test('closed session: a participant still on the reveal view keeps their open gi
   await join(people[1], code, 'Bob', 'b');
 
   await hostDraw(host, 3);
-  const aliceMatch = await openGift(people[0]);
+  const aliceMatch = await openMatch(people[0]);
   await endSession(host);
 
-  // Alice's own tab is still open on the reveal view when the session closes;
-  // it should not be bounced to a plain "session ended" screen, and the gift
-  // she already tapped open should not re-close.
+  // Alice's tab is still open when the session closes: no bounce to a plain "session ended"
+  // screen, and the box she already tapped open stays open
   await people[0].page.getByText('The host ended the session.').waitFor();
   const nameAfterClose = people[0].page.locator('.view-reveal .reveal-name');
   await nameAfterClose.waitFor({ state: 'visible' });
@@ -306,18 +443,15 @@ test('closed session: reloading the same tab resumes into the archived result, n
   await join(people[1], code, 'Bob', 'b');
 
   await hostDraw(host, 3);
-  const aliceMatch = await openGift(people[0]);
+  const aliceMatch = await openMatch(people[0]);
   await endSession(host);
   await people[0].page.getByText('The host ended the session.').waitFor();
 
-  // sessionStorage survives a same-tab reload, so this goes through
-  // auto-resume (boot() -> startConnection), which fails with a WS 4004
-  // ("session not found", since the closed session's live rows are gone) --
-  // that path must also fall back to the archive instead of just clearing
-  // identity and showing a dead end.
+  // sessionStorage survives a same-tab reload, so this goes through auto-resume, which fails with
+  // 4004 once the live rows are gone: that path must also fall back to the archive
   await people[0].page.reload();
   await people[0].page.getByText('Session ended or not found.').waitFor();
-  assert.equal(await openArchivedGift(people[0]), aliceMatch);
+  assert.equal(await openArchivedMatch(people[0]), aliceMatch);
 
   await assertClean([host, ...people]);
 });
@@ -330,12 +464,11 @@ test('closed session: reopening a dropped tab offers Continue, which shows the a
   await join(people[1], code, 'Bob', 'b');
 
   await hostDraw(host, 3);
-  const aliceMatch = await openGift(people[0]);
+  const aliceMatch = await openMatch(people[0]);
   await endSession(host);
   await people[0].page.getByText('The host ended the session.').waitFor();
 
-  // A new tab in the same browser: sessionStorage is empty, localStorage
-  // still remembers Alice, same as "reopening the share link" above.
+  // a new tab in the same browser: sessionStorage is empty, localStorage still remembers Alice
   await people[0].page.close();
   const page = await people[0].context.newPage();
   page.setDefaultTimeout(8000);
@@ -346,7 +479,7 @@ test('closed session: reopening a dropped tab offers Continue, which shows the a
   await page.getByText(`Continue as Alice (${code})?`).waitFor();
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
   await page.getByText("The draw is done! Here's your match.").waitFor();
-  assert.equal(await openArchivedGift(people[0]), aliceMatch);
+  assert.equal(await openArchivedMatch(people[0]), aliceMatch);
 
   await assertClean([host, ...people]);
 });
@@ -358,12 +491,7 @@ test('closed session: a brand new visitor with no identity gets a plain "session
   await join(people[0], code, 'Alice', 'a');
   await join(people[1], code, 'Bob', 'b');
   await hostDraw(host, 3);
-
-  await host.page.getByRole('button', { name: 'End session' }).click();
-  const dlg = host.page.locator('dialog.dlg');
-  await dlg.waitFor({ state: 'visible' });
-  await dlg.getByRole('button', { name: 'End session', exact: true }).click();
-  await host.page.getByText('The host ended the session.').waitFor();
+  await endSession(host);
 
   const stranger = await newPerson('stranger');
   await stranger.page.goto(`${server.base}/?s=${encodeURIComponent(code)}`);
@@ -373,7 +501,7 @@ test('closed session: a brand new visitor with no identity gets a plain "session
 });
 
 test('"I am the HOST" is offered only to visitors allowed to host (behind Cloudflare)', { timeout: 30000 }, async () => {
-  // The browser connects from 127.0.0.1, which plays the Cloudflare tunnel; the header names the visitor.
+  // the browser connects from 127.0.0.1, which plays the Cloudflare tunnel; the header names the visitor
   const gated = await startTestServer({ ALLOWED_HOST_IPS: ['203.0.113.7'], TRUSTED_PROXY_IPS: ['127.0.0.1'] });
   try {
     const visit = async (ip) => {

@@ -4,8 +4,13 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { tokenEquals } from './codes.js';
 
-// 0 was the open-join build and 1 the invite-only build; neither layout can be read by this one
-const SCHEMA_VERSION = 2;
+// 0 was the open-join build and 1 the invite-only build: other layouts, refused rather than migrated
+const SCHEMA_VERSION = 3;
+
+// version -> the statements that lift it one step; applied in order, in one transaction
+const UPGRADES = Object.freeze({
+  2: 'ALTER TABLE sessions ADD COLUMN deadline INTEGER; ALTER TABLE sessions_archive ADD COLUMN deadline INTEGER;',
+});
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS sessions (
@@ -17,7 +22,8 @@ const SCHEMA = `
     event_name TEXT,
     theme TEXT,
     banner TEXT,
-    board_order TEXT NOT NULL
+    board_order TEXT NOT NULL,
+    deadline INTEGER
   );
   CREATE TABLE IF NOT EXISTS participants (
     id TEXT PRIMARY KEY,
@@ -54,7 +60,8 @@ const SCHEMA = `
     theme TEXT,
     banner TEXT,
     board_order TEXT NOT NULL,
-    closed_at INTEGER NOT NULL
+    closed_at INTEGER NOT NULL,
+    deadline INTEGER
   );
   CREATE INDEX IF NOT EXISTS idx_sessions_archive_code ON sessions_archive(code);
   CREATE TABLE IF NOT EXISTS participants_archive (
@@ -90,21 +97,29 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     throw new Error(`Cannot open session database at DB_PATH=${JSON.stringify(dbPath)}: ${err.message}`, { cause: err });
   }
   try {
-    const { user_version: version } = db.prepare('PRAGMA user_version').get();
+    let { user_version: version } = db.prepare('PRAGMA user_version').get();
     const hasSessions = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get();
-    if (version !== SCHEMA_VERSION && hasSessions) {
+    if (hasSessions && version !== SCHEMA_VERSION && !UPGRADES[version]) {
       throw new Error(`it was written by an older version of the app (schema ${version}). Move it away before starting.`);
     }
-    db.exec(SCHEMA);
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`); // a real write: proves the file is writable
+    db.exec('BEGIN');
+    try {
+      if (hasSessions) for (; version < SCHEMA_VERSION; version++) db.exec(UPGRADES[version]);
+      db.exec(SCHEMA);
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`); // a real write: proves the file is writable
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   } catch (err) {
     db.close();
     throw new Error(`Cannot prepare session database at DB_PATH=${JSON.stringify(dbPath)}: ${err.message}`, { cause: err });
   }
 
   const upsertSession = db.prepare(`
-    INSERT INTO sessions (code, host_token, host_participant_id, created_at, state, event_name, theme, banner, board_order)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO sessions (code, host_token, host_participant_id, created_at, state, event_name, theme, banner, board_order, deadline)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(code) DO UPDATE SET
       host_token = excluded.host_token,
       host_participant_id = excluded.host_participant_id,
@@ -112,7 +127,8 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
       event_name = excluded.event_name,
       theme = excluded.theme,
       banner = excluded.banner,
-      board_order = excluded.board_order
+      board_order = excluded.board_order,
+      deadline = excluded.deadline
   `);
   const deleteParticipantsForCode = db.prepare('DELETE FROM participants WHERE code = ?');
   const deleteGiftsForCode = db.prepare('DELETE FROM gifts WHERE code = ?');
@@ -128,8 +144,8 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
   const selectGifts = db.prepare('SELECT * FROM gifts WHERE code = ?');
 
   const insertArchiveSession = db.prepare(`
-    INSERT INTO sessions_archive (code, host_token, host_participant_id, created_at, state, event_name, theme, banner, board_order, closed_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO sessions_archive (code, host_token, host_participant_id, created_at, state, event_name, theme, banner, board_order, closed_at, deadline)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertArchiveParticipant = db.prepare(`
     INSERT INTO participants_archive (archive_id, id, seq, token, name, name_key, fun_fact, is_host, assigned_to, claimed)
@@ -149,7 +165,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     try {
       db.exec('BEGIN');
       upsertSession.run(snap.code, snap.hostToken, snap.hostParticipantId, snap.createdAt, snap.state,
-        snap.event.name, snap.event.theme, snap.event.banner, JSON.stringify(snap.boardOrder));
+        snap.event.name, snap.event.theme, snap.event.banner, JSON.stringify(snap.boardOrder), snap.deadline);
       deleteParticipantsForCode.run(snap.code);
       deleteGiftsForCode.run(snap.code);
       snap.participants.forEach((p, seq) => {
@@ -171,7 +187,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
       const row = selectSession.get(code);
       if (row) {
         const { lastInsertRowid } = insertArchiveSession.run(row.code, row.host_token, row.host_participant_id,
-          row.created_at, row.state, row.event_name, row.theme, row.banner, row.board_order, now());
+          row.created_at, row.state, row.event_name, row.theme, row.banner, row.board_order, now(), row.deadline);
         for (const p of selectParticipants.all(code)) {
           insertArchiveParticipant.run(lastInsertRowid, p.id, p.seq, p.token, p.name, p.name_key, p.fun_fact,
             p.is_host, p.assigned_to, p.claimed);
@@ -205,7 +221,11 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
       // and the gift your Santa wrote you, if the gift stages got that far
       const giver = participants.find((p) => p.assigned_to === me.id);
       const gift = giver ? selectArchiveGift.get(session.archive_id, giver.id) : undefined;
-      return { assignedName: match.name, assignedFunFact: match.fun_fact, text: gift?.text ?? null };
+      // plus the one you wrote for your match
+      const sent = selectArchiveGift.get(session.archive_id, me.id);
+      return {
+        assignedName: match.name, assignedFunFact: match.fun_fact, text: gift?.text ?? null, sent: sent?.text ?? null,
+      };
     }
     return null;
   }
@@ -221,6 +241,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
       case 'gift_unwrapped':
       case 'delivered':
       case 'gift_claimed':
+      case 'deadline_changed':
         persistSession(event.code);
         break;
       case 'closed':
@@ -240,6 +261,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
         state: row.state,
         event: { name: row.event_name, theme: row.theme, banner: row.banner },
         boardOrder: JSON.parse(row.board_order),
+        deadline: row.deadline,
         participants: participants.map((p) => ({
           id: p.id, token: p.token, name: p.name, nameKey: p.name_key,
           funFact: p.fun_fact, isHost: !!p.is_host, assignedTo: p.assigned_to,

@@ -1,7 +1,7 @@
 // Gift-box reveal component + confetti
 import { el } from './dom.js';
 
-const reducedMotion = () =>
+export const reducedMotion = () =>
   typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 export function fireConfetti() {

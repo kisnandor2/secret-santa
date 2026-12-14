@@ -1,6 +1,9 @@
 // One render function per view; each returns a DOM node. All text via el()/textContent.
 import { el } from './dom.js';
 import { createReveal } from './reveal.js';
+import { giftBox } from './presents.js';
+
+const GIFT_MAX = 800; // the server's limit, in characters
 
 function field(id, label, control, hint) {
   return el('div', { class: 'field' },
@@ -34,11 +37,40 @@ function wireSubmit(form, button, errBox, handler) {
   });
 }
 
-function logo(sub) {
+// the event's own name and banner replace the generic heading once a session is known
+function logo(sub, event = null) {
   return el('header', { class: 'brand' },
-    el('h1', {}, 'Secret Santa'),
+    event?.banner
+      ? el('img', { class: 'banner', src: `/api/banners/${encodeURIComponent(event.banner)}`, alt: '' })
+      : null,
+    el('h1', {}, event?.name ?? 'Secret Santa'),
     sub ? el('p', { class: 'sub' }, sub) : null,
   );
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+const WHEN = new Intl.DateTimeFormat(undefined, {
+  weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit',
+});
+export const formatWhen = (ms) => WHEN.format(new Date(ms));
+
+const RELATIVE = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+function fromNow(ms, now) {
+  const minutes = Math.round((ms - now) / 60_000);
+  if (Math.abs(minutes) < 60) return RELATIVE.format(minutes, 'minute');
+  const hours = Math.round(minutes / 60);
+  if (Math.abs(hours) < 48) return RELATIVE.format(hours, 'hour');
+  return RELATIVE.format(Math.round(hours / 24), 'day');
+}
+
+// the server takes late gifts too; the page just lets the latecomer know it noticed
+function dueLine({ deadline, now, sentGift }) {
+  if (deadline === null) return null;
+  if (now <= deadline) return `Due ${formatWhen(deadline)} (${fromNow(deadline, now)}).`;
+  return sentGift === null
+    ? `The deadline was ${formatWhen(deadline)}. The elves are tapping their feet.`
+    : 'Your gift is in. The elves will pretend they did not see the date.';
 }
 
 // canHost: true shows "I am the HOST"; false or null (not known yet) leaves only joining.
@@ -60,7 +92,13 @@ export function renderLanding({ remembered, canHost, onHost, onParticipant, onCo
   );
 }
 
-export function renderHostCreate({ onCreate, onBack }) {
+const select = (id, options) => el('select', { id }, options.map(([value, label]) => el('option', { value }, label)));
+
+/** decorations: { themes: [{ id, label }], banners: [name] }, or null while unknown (the pickers wait). */
+export function renderHostCreate({ decorations, onCreate, onBack }) {
+  const eventName = el('input', { id: 'hc-event', type: 'text', maxlength: '60', autocomplete: 'off', placeholder: 'Office party' });
+  const theme = select('hc-theme', [['', 'No theme'], ...(decorations?.themes ?? []).map((t) => [t.id, t.label])]);
+  const banner = select('hc-banner', [['', 'No banner'], ...(decorations?.banners ?? []).map((b) => [b, b])]);
   const name = el('input', { id: 'hc-name', type: 'text', maxlength: '40', autocomplete: 'off', required: '' });
   const fact = el('textarea', { id: 'hc-fact', maxlength: '200', rows: '3' });
   const skip = el('input', { id: 'hc-skip', type: 'checkbox' });
@@ -75,14 +113,18 @@ export function renderHostCreate({ onCreate, onBack }) {
   const err = errorBox();
   const submit = el('button', { type: 'submit', class: 'btn primary big' }, 'Create session');
   const form = el('form', { class: 'stack', novalidate: '' },
+    field('hc-event', 'Event name', eventName, 'Optional. Shown at the top for everyone.'),
+    decorations?.themes.length ? field('hc-theme', 'Theme', theme) : null,
+    decorations?.banners.length ? field('hc-banner', 'Banner', banner) : null,
     fields,
     el('label', { class: 'check', for: 'hc-skip' }, skip, el('span', {}, 'I do NOT participate (organizer only)')),
     err, submit,
   );
   wireSubmit(form, submit, err, async () => {
-    if (skip.checked) return onCreate({ participate: false });
+    const event = { eventName: eventName.value, theme: theme.value, banner: banner.value };
+    if (skip.checked) return onCreate({ participate: false, ...event });
     if (!name.value.trim()) throw new Error('Please enter your name.');
-    return onCreate({ participate: true, name: name.value, funFact: fact.value });
+    return onCreate({ participate: true, name: name.value, funFact: fact.value, ...event });
   });
   return el('section', { class: 'view view-create' },
     logo('Create a session'),
@@ -112,12 +154,11 @@ export function renderJoin({ code, onJoin, onBack }) {
     if (!name.value.trim()) throw new Error('Please enter your name.');
     return onJoin(codeIn.value.trim(), { name: name.value, funFact: fact.value });
   });
-  const view = el('section', { class: 'view view-join' },
+  return el('section', { class: 'view view-join' },
     logo('Join a session'),
     form,
     el('button', { type: 'button', class: 'btn link', onclick: onBack }, 'Back'),
   );
-  return view;
 }
 
 export function renderConnecting() {
@@ -127,16 +168,110 @@ export function renderConnecting() {
   );
 }
 
-export function renderWaiting({ name, code }) {
+export function renderWaiting({ name, code, event }) {
   return el('section', { class: 'view view-waiting' },
-    logo(),
+    logo(null, event),
     el('p', { class: 'waiting pulse', role: 'status' }, 'Waiting for the host to draw…'),
     name ? el('p', { class: 'who' }, 'You joined as ', el('strong', {}, name)) : null,
     code ? el('p', { class: 'hint center' }, `Session ${code}`) : null,
   );
 }
 
-function card(p, { canRemove, onRemove, isNew }) {
+/**
+ * The shared board: one box per gift, never saying who it is from or for. While gifts are being
+ * written it counts what is missing; while presents are opened it counts what is still wrapped.
+ * Only the host unwraps (onUnwrap); an opened box can be read again by anyone (onRead).
+ */
+function renderBoard({ state, expected, boxes, onUnwrap = null, onRead }) {
+  const wrapped = boxes.filter((b) => !b.opened).length;
+  const counter = state === 'drawn'
+    ? (expected === 0 ? 'All in' : `${plural(expected, 'more gift')} expected`)
+    : (wrapped === 0 ? 'All opened' : `${wrapped} still wrapped`);
+  const items = boxes.map((b) => el('li', { class: 'board-slot' }, b.opened
+    ? giftBox({ opened: true, label: 'An opened gift. Activate to read it.', onOpen: () => onRead(b.text) })
+    : giftBox({ label: onUnwrap ? 'A wrapped gift. Activate to unwrap it.' : 'A wrapped gift', onOpen: onUnwrap && (() => onUnwrap(b.id)) })));
+  return el('section', { class: 'board-wrap', 'aria-label': 'Presents' },
+    el('p', { class: 'counter', role: 'status' }, counter),
+    boxes.length
+      ? el('ul', { class: 'board' }, items)
+      : el('p', { class: 'hint center' }, 'Gifts show up here as they come in. Nothing on them says who they are for.'),
+  );
+}
+
+/**
+ * A person's own part of the event: their match, the gift they write for them, and later the gift
+ * someone wrote for them. Shared by participants and a participating host.
+ */
+function renderMyPart({
+  state, deadline, now, match, matchOpened, animateMatch, onMatchOpened, sentGift, draft, pending, onDraft, onSave,
+  ownGift, arriving, onClaim, onRead,
+}) {
+  if (!match) return el('p', { class: 'hint center', role: 'status' }, 'Waiting for your match…');
+  const reveal = createReveal({ ...match, onOpen: onMatchOpened });
+  if (matchOpened) reveal.open(animateMatch);
+  const parts = [reveal.node];
+
+  if (matchOpened && state === 'drawn') {
+    const text = el('textarea', { id: 'gift-text', maxlength: String(GIFT_MAX), rows: '8', placeholder: 'A poem, a story, a few kind words…' });
+    text.value = draft ?? sentGift ?? '';
+    const count = el('span', { class: 'hint' }, `${[...text.value].length} / ${GIFT_MAX}`);
+    text.addEventListener('input', () => {
+      count.textContent = `${[...text.value].length} / ${GIFT_MAX}`;
+      onDraft(text.value);
+    });
+    const unsaved = draft !== null && draft !== sentGift;
+    const status = sentGift === null
+      ? 'Not saved yet.'
+      : unsaved ? 'Changes not saved yet.' : 'Saved. You can change it until the presents are opened.';
+    const save = el('button', { type: 'submit', class: 'btn primary' }, sentGift === null ? 'Save gift' : 'Save changes');
+    save.disabled = pending === 'write_gift';
+    const due = dueLine({ deadline, now, sentGift });
+    const form = el('form', { class: 'stack writer', novalidate: '' },
+      due ? el('p', { class: `due${now > deadline ? ' late' : ''}` }, due) : null,
+      field('gift-text', `Your gift for ${match.assignedName}`, text),
+      el('div', { class: 'row writer-foot' }, el('p', { class: 'hint', role: 'status' }, status), count),
+      save);
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      if (!save.disabled) onSave(text.value);
+    });
+    parts.push(form);
+  } else if (sentGift !== null) {
+    parts.push(el('section', { class: 'stack' },
+      el('h2', { class: 'part-title' }, `The gift you gave ${match.assignedName}`),
+      el('div', { class: 'paper small' }, sentGift)));
+  }
+
+  if (state === 'delivered' && ownGift) {
+    parts.unshift(el('section', { class: `own-gift stack center${arriving ? ' arrive' : ''}` },
+      el('h2', { class: 'part-title' }, ownGift.claimed ? 'Your gift' : 'A gift is waiting for you'),
+      giftBox({
+        big: true,
+        opened: ownGift.claimed,
+        label: ownGift.claimed ? 'Your gift. Activate to read it again.' : 'Your gift. Activate to open it.',
+        disabled: pending === 'claim_gift',
+        onOpen: ownGift.claimed ? () => onRead(ownGift.text) : onClaim,
+      }),
+      el('p', { class: 'hint' }, ownGift.claimed ? 'Tap it to read it again.' : 'Tap it to open it.')));
+  }
+  return el('div', { class: 'stack my-part' }, parts);
+}
+
+const STAGE_LINES = Object.freeze({
+  drawn: 'The draw is done! Open your box, then write a gift for your match.',
+  opened: 'The host is opening the presents. Yours is on its way.',
+  delivered: 'Your gift has arrived.',
+});
+
+// a participant only ever sees their own match and gifts; the board stays on the host's screen
+export function renderParticipant({ state, event, myPart, onRead }) {
+  return el('section', { class: 'view view-participant' },
+    logo(STAGE_LINES[state], event),
+    renderMyPart({ ...myPart, state, onRead }),
+  );
+}
+
+function card(p, { canRemove, onRemove, isNew, delivered }) {
   return el('li', { class: 'card' + (isNew ? ' enter' : ''), dataset: { id: p.id } },
     el('div', { class: 'card-head' },
       el('span', {
@@ -146,6 +281,7 @@ function card(p, { canRemove, onRemove, isNew }) {
       }),
       el('strong', { class: 'card-name' }, p.name),
       p.isHost ? el('span', { class: 'badge' }, 'host') : null,
+      delivered ? el('span', { class: `chip${p.claimed ? ' done' : ''}` }, p.claimed ? 'gift opened' : 'gift waiting') : null,
       canRemove && !p.isHost
         ? el('button', {
           type: 'button', class: 'remove', 'aria-label': `Remove ${p.name}`,
@@ -157,41 +293,62 @@ function card(p, { canRemove, onRemove, isNew }) {
   );
 }
 
+function stageControls({
+  state, deadline, count, expected, boxes, participants, pending, connected, onDraw, onChangeDeadline, onOpenPresents, onDeliver,
+}) {
+  if (state === 'waiting') {
+    const draw = el('button', { type: 'button', class: 'btn primary big', onclick: onDraw }, 'Draw!');
+    draw.disabled = count < 3 || pending === 'start_draw' || !connected;
+    return [count < 3 ? el('p', { class: 'hint center' }, 'At least 3 participants are needed to draw.') : null, draw];
+  }
+  if (state === 'drawn') {
+    const open = el('button', { type: 'button', class: 'btn primary big', onclick: onOpenPresents }, 'Open presents');
+    open.disabled = expected > 0 || pending === 'open_presents' || !connected;
+    const change = el('button', { type: 'button', class: 'btn ghost', onclick: onChangeDeadline }, 'Change deadline');
+    change.disabled = pending === 'set_deadline' || !connected;
+    return [
+      el('p', { class: 'done' }, 'Draw complete ✓'),
+      // sessions drawn before deadlines existed come back without one
+      el('div', { class: 'row deadline-row' },
+        el('p', { class: 'due' }, deadline === null ? 'No deadline set yet' : `Gifts due ${formatWhen(deadline)}`), change),
+      open,
+    ];
+  }
+  if (state === 'opened') {
+    const deliver = el('button', { type: 'button', class: 'btn primary big', onclick: onDeliver }, 'Deliver presents');
+    deliver.disabled = boxes.some((b) => !b.opened) || pending === 'deliver' || !connected;
+    return [deliver];
+  }
+  const claimed = participants.filter((p) => p.claimed).length;
+  return [el('p', { class: 'done', role: 'status' }, `${claimed} of ${plural(participants.length, 'gift')} opened`)];
+}
+
 export function renderHostRoom({
-  code, link, participants, drawn, drawPending, connected, participates, hostResult, revealedByHost,
-  animateHostReveal, seenIds, onCopy, onDraw, onEnd, onRemove, onRevealHost, onHideHost,
+  code, link, event, participants, state, deadline, expected, boxes, pending, connected, participates, revealedByHost,
+  myPart, seenIds, onCopy, onDraw, onChangeDeadline, onOpenPresents, onDeliver, onEnd, onRemove, onUnwrap, onRead,
+  onRevealHost, onHideHost,
 }) {
   const count = participants.length;
-  const canDraw = count >= 3 && !drawn && !drawPending && connected;
-  const drawBtn = el('button', { type: 'button', class: 'btn primary big', onclick: onDraw }, 'Draw!');
-  drawBtn.disabled = !canDraw;
-
   const list = el('ul', { class: 'cards', 'aria-live': 'polite', 'aria-label': 'Participants' },
-    participants.map((p) => card(p, { canRemove: !drawn, onRemove, isNew: !seenIds.has(p.id) })));
+    participants.map((p) => card(p, {
+      canRemove: state === 'waiting', onRemove, isNew: !seenIds.has(p.id), delivered: state === 'delivered',
+    })));
 
-  let afterDraw = null;
-  if (drawn) {
-    const parts = [el('p', { class: 'done' }, 'Draw complete ✓')];
-    if (participates) {
-      if (!hostResult) {
-        parts.push(el('p', { class: 'hint center' }, 'Waiting for your result…'));
-      } else if (!revealedByHost) {
-        parts.push(el('button', { type: 'button', class: 'btn secondary', onclick: onRevealHost }, 'Reveal my match'));
-      } else {
-        const r = createReveal({ assignedName: hostResult.assignedName, assignedFunFact: hostResult.assignedFunFact });
-        r.open(animateHostReveal);
-        parts.push(r.node);
-        parts.push(el('button', { type: 'button', class: 'btn ghost', onclick: onHideHost }, 'Hide'));
-      }
-    }
-    afterDraw = el('div', { class: 'stack center' }, parts);
+  let mine = null;
+  if (participates && state !== 'waiting') {
+    mine = revealedByHost
+      ? el('section', { class: 'stack host-part' },
+        el('h2', { class: 'part-title' }, 'Your part'),
+        renderMyPart({ ...myPart, state, onRead }),
+        el('button', { type: 'button', class: 'btn ghost', onclick: onHideHost }, 'Hide'))
+      : el('button', { type: 'button', class: 'btn secondary', onclick: onRevealHost }, 'Reveal my match');
   }
 
   return el('section', { class: 'view view-host' },
-    logo('Share this code with your group'),
+    logo('Share this code with your group', event),
     el('div', { class: 'code-box' },
       el('p', { class: 'code', 'aria-label': `Session code ${code}` }, code),
-      // Always-visible link: the manual fallback when the browser refuses to copy for us
+      // always-visible link: the manual fallback when the browser refuses to copy for us
       el('input', {
         type: 'text', class: 'share-link', readonly: '', value: link, 'aria-label': 'Join link',
         onfocus: (e) => e.target.select(),
@@ -201,32 +358,35 @@ export function renderHostRoom({
     ),
     el('p', { class: 'count', role: 'status' }, `${count} ${count === 1 ? 'person' : 'people'} joined`),
     list,
-    count < 3 && !drawn ? el('p', { class: 'hint center' }, 'At least 3 participants are needed to draw.') : null,
-    drawn ? afterDraw : drawBtn,
+    ...stageControls({
+      state, deadline, count, expected, boxes, participants, pending, connected, onDraw, onChangeDeadline, onOpenPresents, onDeliver,
+    }),
+    state === 'drawn' || state === 'opened'
+      ? renderBoard({ state, expected, boxes, onUnwrap: state === 'opened' ? onUnwrap : null, onRead })
+      : null,
+    mine,
     el('button', { type: 'button', class: 'btn danger', onclick: onEnd }, 'End session'),
   );
 }
 
-export function renderReveal({ result, boxOpened, onOpened }) {
-  const r = createReveal({
-    assignedName: result.assignedName,
-    assignedFunFact: result.assignedFunFact,
-    onOpen: onOpened,
-  });
-  if (boxOpened) r.open(false);
-  return el('section', { class: 'view view-reveal' },
-    logo('The draw is done!'),
-    r.node,
-  );
-}
-
-export function renderArchivedResult({ message, result, boxOpened, onOpened, onBack }) {
+/** A closed session, looked up by the person's own token: their match, and both gifts when there are any. */
+export function renderArchivedResult({ message, result, boxOpened, onOpened, onRead, onBack }) {
   const r = createReveal({ assignedName: result.assignedName, assignedFunFact: result.assignedFunFact, onOpen: onOpened });
   if (boxOpened) r.open(false);
   return el('section', { class: 'view view-reveal' },
     logo(),
     el('p', { class: 'ended-msg', role: 'status' }, message),
     r.node,
+    result.text !== null && result.text !== undefined
+      ? el('section', { class: 'own-gift stack center' },
+        el('h2', { class: 'part-title' }, 'Your gift'),
+        giftBox({ big: true, opened: true, label: 'Your gift. Activate to read it.', onOpen: () => onRead(result.text) }))
+      : null,
+    result.sent
+      ? el('section', { class: 'stack' },
+        el('h2', { class: 'part-title' }, `The gift you gave ${result.assignedName}`),
+        el('div', { class: 'paper small' }, result.sent))
+      : null,
     el('button', { type: 'button', class: 'btn link', onclick: onBack }, 'Back to start'),
   );
 }
@@ -237,6 +397,64 @@ export function renderEnded({ message, onBack }) {
     el('p', { class: 'ended-msg', role: 'status' }, message),
     el('button', { type: 'button', class: 'btn primary big', onclick: onBack }, 'Back to start'),
   );
+}
+
+const pad = (n) => String(n).padStart(2, '0');
+// datetime-local works in the browser's own time zone, so the host picks a local time and the server gets the instant
+const toLocalInput = (ms) => {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+/** A week from `now`, at 18:00 local time. */
+export function defaultDeadline(now) {
+  const d = new Date(now + 7 * 86_400_000);
+  d.setHours(18, 0, 0, 0);
+  return d.getTime();
+}
+
+/**
+ * Native <dialog> asking for a date and time; ask({ title, body, label, initial }) resolves
+ * with epoch ms, or null when cancelled. A time in the past is refused inline.
+ */
+export function createDeadlineDialog() {
+  const title = el('h2', { class: 'dlg-title', id: 'dl-title' });
+  const body = el('p', {});
+  const input = el('input', { id: 'dl-when', type: 'datetime-local', required: '' });
+  const err = errorBox();
+  const ok = el('button', { type: 'submit', class: 'btn primary' });
+  const cancel = el('button', { type: 'button', class: 'btn ghost' }, 'Cancel');
+  const form = el('form', { class: 'stack', novalidate: '' },
+    body, field('dl-when', 'Gifts due', input, 'Late gifts are still accepted, with a raised eyebrow.'),
+    err, el('div', { class: 'row' }, cancel, ok));
+  const dialog = el('dialog', { class: 'dlg', 'aria-labelledby': 'dl-title' }, title, form);
+  let resolve = null;
+  const done = (v) => {
+    const r = resolve; resolve = null;
+    if (dialog.open) dialog.close();
+    r?.(v);
+  };
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const when = input.value ? new Date(input.value).getTime() : NaN;
+    if (!Number.isFinite(when)) return showError(err, 'Pick a date and time.');
+    if (when <= Date.now()) return showError(err, 'That moment has already passed. Pick a later one.');
+    done(when);
+  });
+  cancel.addEventListener('click', () => done(null));
+  dialog.addEventListener('close', () => done(null));
+  return {
+    dialog,
+    ask({ title: t, body: text, label, initial }) {
+      title.textContent = t;
+      body.textContent = text;
+      ok.textContent = label;
+      input.value = toLocalInput(initial);
+      showError(err, '');
+      if (resolve) done(null);
+      return new Promise((res) => { resolve = res; dialog.showModal(); input.focus(); });
+    },
+  };
 }
 
 /** Native <dialog> confirm; returns { dialog, ask(title, body, confirmLabel) -> Promise<boolean> }. */

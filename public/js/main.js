@@ -3,6 +3,7 @@ import * as api from './api.js';
 import * as identity from './identity.js';
 import { connect } from './socket.js';
 import * as views from './views.js';
+import { createGiftDialog, prepareDelivery } from './presents.js';
 
 const app = document.getElementById('app');
 const toastEl = document.getElementById('toast');
@@ -15,9 +16,13 @@ const MESSAGES = {
   4011: 'The host removed you from this session.',
 };
 
+// the action whose answer is what ends its pending state
+const SETTLES = Object.freeze({ drawn: 'start_draw', opened: 'open_presents', delivered: 'deliver' });
+
 const s = {
   screen: 'landing',       // landing | hostCreate | join (only while there is no identity)
   canHost: null,           // from /api/capabilities: null until known, then true/false
+  decorations: null,       // from /api/decorations: { themes, banners }, null until known
   joinCode: '',
   id: null,                // { code, token, role, name } once created/joined/resumed
   conn: null,              // socket handle
@@ -26,21 +31,30 @@ const s = {
   code: null,
   name: null,
   participantId: null,
-  serverState: 'waiting',
-  participants: [],
-  result: null,            // own draw_result (participant or participating host)
-  drawComplete: false,
-  drawPending: false,
-  revealedByHost: false,   // local only
-  animateHostReveal: false,
-  boxOpened: false,        // local only
+  event: null,             // { name, theme, banner }
+  stage: 'waiting',        // waiting | drawn | opened | delivered, from welcome and stage frames
+  deadline: null,          // epoch ms, set by the draw
+  participants: [],        // host only
+  expected: 0,             // host only: gifts still missing
+  boxes: [],               // host only: the board
+  match: null,             // own match { assignedName, assignedFunFact }
+  sentGift: null,          // the gift text this person wrote, as the server holds it
+  ownGift: null,           // after delivery: { claimed, text }
+  draft: null,             // gift text typed but not saved; null when the textarea shows what was saved
+  pending: null,           // the message type sent and not answered yet
+  matchOpened: false,      // local: the match box was tapped open
+  animateMatch: false,     // one render: play the match box opening
+  giftArriving: false,     // one render: play the own gift dropping in
+  revealedByHost: false,   // local: a participating host chose to show their part
   connected: false,
   ended: null,             // message string when in the ended view
   endedResult: null,       // archived result shown alongside `ended`, if one was found
 };
 const seenIds = new Set();
 const confirmer = views.createConfirm();
-document.body.append(confirmer.dialog);
+const deadlineAsk = views.createDeadlineDialog();
+const giftDialog = createGiftDialog();
+document.body.append(confirmer.dialog, deadlineAsk.dialog, giftDialog.dialog);
 
 // ---- toast / status ------------------------------------------------------
 let toastTimer = null;
@@ -60,12 +74,14 @@ function setStatus(status) {
 function resetSessionState() {
   if (s.conn) { s.conn.close(); s.conn = null; }
   Object.assign(s, {
-    id: null, welcomed: false, role: null, code: null, name: null, participantId: null,
-    serverState: 'waiting', participants: [], result: null, drawComplete: false,
-    drawPending: false, revealedByHost: false, animateHostReveal: false, boxOpened: false,
+    id: null, welcomed: false, role: null, code: null, name: null, participantId: null, event: null,
+    stage: 'waiting', deadline: null, participants: [], expected: 0, boxes: [],
+    match: null, sentGift: null, ownGift: null, draft: null, pending: null,
+    matchOpened: false, animateMatch: false, giftArriving: false, revealedByHost: false,
     connected: false, endedResult: null,
   });
   seenIds.clear();
+  giftDialog.close();
   setStatus('connected');
   statusEl.hidden = true;
 }
@@ -80,8 +96,8 @@ function startConnection(ident) {
   s.conn = connect({
     code: ident.code,
     token: ident.token,
-    onMessage: onMessage,
-    onTerminal: onTerminal,
+    onMessage,
+    onTerminal,
     onStatus: (st) => { setStatus(st); render(); },
   });
   render();
@@ -104,10 +120,8 @@ function endWith(message, { toLanding = false } = {}) {
 function onTerminal(code) {
   const msg = MESSAGES[code] || 'Disconnected from the session.';
   if (s.ended) { render(); return; } // a more specific message arrived first
-  // 4004 ("session not found") is also what a same-tab reload gets from
-  // auto-resume (sessionStorage survives a reload) once the session has
-  // closed and its live rows are gone: check the archive before giving up,
-  // same as the 'session_closed' message and the "Continue" banner do.
+  // 4004 is also what a same-tab reload gets once the session has closed and its
+  // live rows are gone: check the archive before giving up, like session_closed does
   if (code === 4004 && s.id) {
     const ident = s.id;
     api.getArchivedResult(ident.code, ident.token).then((result) => {
@@ -123,6 +137,12 @@ function onTerminal(code) {
   endWith(msg, { toLanding: code === 4001 || code === 4004 });
 }
 
+const deadlinePassed = () => s.deadline !== null && Date.now() > s.deadline;
+
+function settle(type) {
+  if (s.pending === type) s.pending = null;
+}
+
 // ---- §8.2 server messages (any order) -------------------------------------
 function onMessage(msg) {
   switch (msg.type) {
@@ -132,25 +152,50 @@ function onMessage(msg) {
       s.code = msg.code || s.code;
       s.participantId = msg.participantId ?? null;
       s.name = msg.name ?? s.name;
-      s.serverState = msg.state;
-      s.drawPending = false; // a start_draw sent on a previous socket may never have arrived
+      s.event = msg.event ?? null;
+      s.stage = msg.state;
+      s.pending = null; // a message sent on a previous socket may never have arrived
       break;
+    case 'stage': {
+      const delivering = s.stage === 'opened' && msg.state === 'delivered';
+      s.stage = msg.state;
+      s.deadline = msg.deadline ?? null;
+      settle(SETTLES[msg.state]);
+      settle('set_deadline');
+      if (delivering) { deliver(); return; }
+      break;
+    }
     case 'participants_update':
       s.participants = Array.isArray(msg.participants) ? msg.participants : [];
-      s.serverState = msg.state;
-      if (msg.state === 'drawn') s.drawPending = false;
+      s.expected = msg.expected;
       break;
-    case 'board':
-      // Everyone gets the board; its state says whether the draw has happened yet.
-      s.serverState = msg.state;
-      if (msg.state !== 'waiting') { s.drawComplete = true; s.drawPending = false; }
+    case 'board': {
+      // a box that was wrapped on the last board and is open now was just unwrapped by the host
+      const before = new Map(s.boxes.map((b) => [b.id, b.opened]));
+      const unwrapped = msg.boxes.find((b) => b.opened && before.get(b.id) === false);
+      s.boxes = msg.boxes;
+      s.expected = msg.expected;
+      if (unwrapped) giftDialog.show(unwrapped.text, { unwrap: true, heading: 'Unwrapped!' });
       break;
+    }
     case 'match':
-      // Host: stored only; shown after "Reveal my match". Participant: closed box appears.
-      s.result = { assignedName: msg.assignedName, assignedFunFact: msg.assignedFunFact };
-      s.serverState = 'drawn';
-      s.drawPending = false;
+      s.match = { assignedName: msg.assignedName, assignedFunFact: msg.assignedFunFact };
       break;
+    case 'sent_gift':
+      if (s.pending === 'write_gift') {
+        s.pending = null;
+        s.draft = null;
+        toast(deadlinePassed() ? 'Saved. Fashionably late, but saved.' : 'Gift saved.');
+      }
+      s.sentGift = msg.text;
+      break;
+    case 'own_gift': {
+      const justOpened = s.ownGift?.claimed === false && msg.claimed;
+      s.ownGift = { claimed: msg.claimed, text: msg.text };
+      settle('claim_gift');
+      if (justOpened) giftDialog.show(msg.text ?? '', { unwrap: true });
+      break;
+    }
     case 'removed':
       endWith(MESSAGES[4011]);
       return;
@@ -158,24 +203,24 @@ function onMessage(msg) {
       if (s.ended) return; // a more specific message arrived first
       const code = s.code;
       const token = s.id?.token;
-      const wasBoxOpened = s.boxOpened; // don't re-close a gift the participant already tapped open
-      const message = msg.reason === 'ttl' ? 'This session has expired.' : 'The host ended the session.';
-      // Set synchronously: the WS 'close' (4010) that follows this message is a
-      // no-op once s.ended is set (see onTerminal's guard), so it can't race us.
-      s.ended = message;
+      // an organizer who didn't take part has no match and no gift: nothing in the archive to look up
+      const tookPart = s.participantId !== null;
+      const wasOpened = s.matchOpened; // don't re-close a box the person already tapped open
+      // set synchronously: the 4010 close that follows is a no-op once s.ended is set (see onTerminal)
+      s.ended = 'The host ended the session.';
       resetSessionState();
-      s.boxOpened = wasBoxOpened;
+      s.matchOpened = wasOpened;
       try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
       render();
-      api.getArchivedResult(code, token).then((result) => {
+      (tookPart ? api.getArchivedResult(code, token) : Promise.resolve(null)).then((result) => {
         if (result) s.endedResult = result;
-        else identity.clear(); // nothing to look up later; forget this identity, as before
+        else identity.clear(); // nothing to look up later; forget this identity
         render();
       });
       return;
     }
     case 'error':
-      s.drawPending = false;
+      if (s.pending === msg.re) s.pending = null;
       toast(msg.message || 'Something went wrong.');
       break;
     default:
@@ -184,7 +229,24 @@ function onMessage(msg) {
   render();
 }
 
+// the board is still on the host's screen at this point: copy it before the delivered view replaces it
+function deliver() {
+  const flight = prepareDelivery([...app.querySelectorAll('.board .present')]);
+  s.giftArriving = s.participantId !== null;
+  render();
+  flight?.play(app.querySelector('.cards') ?? app.querySelector('.own-gift'));
+}
+
 // ---- actions ---------------------------------------------------------------
+function send(msg, { pending = null } = {}) {
+  if (!s.conn?.send(msg)) {
+    toast('Not connected. Try again in a moment.');
+    return false;
+  }
+  if (pending) s.pending = pending;
+  return true;
+}
+
 function afterAuth({ code, token, role, name }) {
   const ident = { code, token, role, name };
   identity.save(ident);
@@ -240,29 +302,63 @@ async function copyLink() {
 
 async function onDraw() {
   const n = s.participants.length;
-  const ok = await confirmer.ask(`Draw for ${n} people?`, 'No one else can join after this.', 'Draw');
-  if (!ok || s.serverState !== 'waiting' || s.drawPending) return;
+  const deadline = await deadlineAsk.ask({
+    title: `Draw for ${n} people?`,
+    body: 'No one else can join after this. Everyone then writes a gift for their match.',
+    label: 'Draw',
+    initial: views.defaultDeadline(Date.now()),
+  });
+  if (deadline === null || s.stage !== 'waiting' || s.pending) return;
   if (s.participants.length !== n) {
     toast('The participant list changed. Check it and press Draw again.');
     return;
   }
-  if (s.conn && s.conn.send({ type: 'start_draw' })) {
-    s.drawPending = true;
-    render();
-  } else {
-    toast('Not connected. Try again in a moment.');
-  }
+  if (send({ type: 'start_draw', deadline }, { pending: 'start_draw' })) render();
 }
+
+async function onChangeDeadline() {
+  const deadline = await deadlineAsk.ask({
+    title: 'Change the deadline?',
+    body: 'Everyone sees the new date right away.',
+    label: 'Change deadline',
+    initial: s.deadline !== null && s.deadline > Date.now() ? s.deadline : views.defaultDeadline(Date.now()),
+  });
+  if (deadline === null || s.stage !== 'drawn') return;
+  if (send({ type: 'set_deadline', deadline }, { pending: 'set_deadline' })) render();
+}
+
+async function onOpenPresents() {
+  const ok = await confirmer.ask('Open the presents?', 'Nobody can change their gift after this.', 'Open presents');
+  if (ok && s.stage === 'drawn' && send({ type: 'open_presents' }, { pending: 'open_presents' })) render();
+}
+
+async function onDeliver() {
+  const ok = await confirmer.ask('Deliver the presents?', 'Everyone gets their own gift to open.', 'Deliver');
+  if (ok && s.stage === 'opened' && send({ type: 'deliver' }, { pending: 'deliver' })) render();
+}
+
 async function onEnd() {
-  const ok = await confirmer.ask('End this session?', 'Everyone will be disconnected and the draw is lost.', 'End session');
-  if (ok && !(s.conn && s.conn.send({ type: 'close_session' }))) toast('Not connected. Try again in a moment.');
+  const ok = await confirmer.ask('End this session?', 'Everyone is disconnected. Matches and gifts stay readable for everyone who took part.', 'End session');
+  if (ok) send({ type: 'close_session' });
 }
-function onRemove(id) {
-  if (!(s.conn && s.conn.send({ type: 'remove_participant', id }))) toast('Not connected. Try again in a moment.');
+
+const onRemove = (id) => send({ type: 'remove_participant', id });
+const onUnwrap = (id) => send({ type: 'unwrap_gift', id });
+const onRead = (text) => giftDialog.show(text);
+
+function onSave(text) {
+  s.draft = text;
+  if (send({ type: 'write_gift', text }, { pending: 'write_gift' })) render();
 }
+
+function onClaim() {
+  if (send({ type: 'claim_gift' }, { pending: 'claim_gift' })) render();
+}
+
 function backToStart() {
   s.ended = null;
   s.endedResult = null;
+  s.matchOpened = false;
   s.screen = 'landing';
   s.joinCode = '';
   try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
@@ -270,12 +366,36 @@ function backToStart() {
 }
 
 // ---- render ----------------------------------------------------------------
+function myPart() {
+  return {
+    deadline: s.deadline,
+    now: Date.now(),
+    match: s.match,
+    matchOpened: s.matchOpened,
+    animateMatch: s.animateMatch,
+    // reopening an already-open box on re-render calls this again: only the first opening renders
+    onMatchOpened: () => {
+      if (s.matchOpened) return;
+      s.matchOpened = true;
+      render();
+    },
+    sentGift: s.sentGift,
+    draft: s.draft,
+    pending: s.pending,
+    onDraft: (text) => { s.draft = text; },
+    onSave,
+    ownGift: s.ownGift,
+    arriving: s.giftArriving,
+    onClaim,
+  };
+}
+
 function currentView() {
   if (s.ended) {
     return s.endedResult
       ? views.renderArchivedResult({
-        message: s.ended, result: s.endedResult, boxOpened: s.boxOpened,
-        onOpened: () => { s.boxOpened = true; }, onBack: backToStart,
+        message: s.ended, result: s.endedResult, boxOpened: s.matchOpened,
+        onOpened: () => { s.matchOpened = true; }, onRead, onBack: backToStart,
       })
       : views.renderEnded({ message: s.ended, onBack: backToStart });
   }
@@ -286,34 +406,39 @@ function currentView() {
       const node = views.renderHostRoom({
         code: s.code,
         link: shareLink(),
+        event: s.event,
         participants: s.participants,
-        drawn: s.serverState === 'drawn' || s.drawComplete,
-        drawPending: s.drawPending,
+        state: s.stage,
+        deadline: s.deadline,
+        expected: s.expected,
+        boxes: s.boxes,
+        pending: s.pending,
         connected: s.connected,
         participates: s.participantId !== null,
-        hostResult: s.result,
         revealedByHost: s.revealedByHost,
-        animateHostReveal: s.animateHostReveal,
+        myPart: myPart(),
         seenIds,
         onCopy: copyLink,
         onDraw,
+        onChangeDeadline,
+        onOpenPresents,
+        onDeliver,
         onEnd,
         onRemove,
-        onRevealHost: () => { s.revealedByHost = true; s.animateHostReveal = true; render(); },
-        onHideHost: () => { s.revealedByHost = false; s.animateHostReveal = false; render(); },
+        onUnwrap,
+        onRead,
+        onRevealHost: () => { s.revealedByHost = true; s.matchOpened = true; s.animateMatch = true; render(); },
+        onHideHost: () => { s.revealedByHost = false; render(); },
       });
-      s.animateHostReveal = false;
       for (const p of s.participants) seenIds.add(p.id);
       return node;
     }
-    if (s.result) {
-      return views.renderReveal({ result: s.result, boxOpened: s.boxOpened, onOpened: () => { s.boxOpened = true; } });
-    }
-    return views.renderWaiting({ name: s.name, code: s.code });
+    if (s.stage === 'waiting') return views.renderWaiting({ name: s.name, code: s.code, event: s.event });
+    return views.renderParticipant({ state: s.stage, event: s.event, myPart: myPart(), onRead });
   }
 
   if (s.screen === 'hostCreate' && s.canHost) {
-    return views.renderHostCreate({ onCreate, onBack: backToStart });
+    return views.renderHostCreate({ decorations: s.decorations, onCreate, onBack: backToStart });
   }
   if (s.screen === 'join') {
     return views.renderJoin({ code: s.joinCode, onJoin, onBack: backToStart });
@@ -326,8 +451,7 @@ function currentView() {
     onContinue: async () => {
       const r = identity.loadRemembered();
       if (!r) { render(); return; }
-      // The session may have closed since this identity was last used; check
-      // the archive before trying to open a live connection to it.
+      // the session may have closed since this identity was last used: check the archive first
       const result = await api.getArchivedResult(r.code, r.token);
       if (result) {
         s.ended = 'The draw is done! Here\'s your match.';
@@ -343,20 +467,51 @@ function currentView() {
   });
 }
 
+// the countdown to the deadline only moves if something re-renders; this does, while it matters
+let ticker = null;
+function syncTicker() {
+  const wanted = s.id !== null && s.stage === 'drawn' && s.deadline !== null;
+  if (wanted && !ticker) ticker = setInterval(render, 30_000);
+  if (!wanted && ticker) { clearInterval(ticker); ticker = null; }
+}
+
+// Messages re-render while people type: keep the focused field, its selection and the scroll
+// position when the same view comes back, so a gift being written is never interrupted.
 function render() {
-  const view = currentView();
-  app.replaceChildren(view);
+  const before = app.firstElementChild?.className;
+  const active = app.contains(document.activeElement) && document.activeElement.id ? document.activeElement : null;
+  const keep = active && {
+    id: active.id,
+    start: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+    end: active.selectionEnd,
+  };
+  const y = window.scrollY;
+
+  if (s.event?.theme) document.documentElement.dataset.theme = s.event.theme;
+  else delete document.documentElement.dataset.theme;
+  app.replaceChildren(currentView());
+  s.animateMatch = false;
+  s.giftArriving = false;
+  syncTicker();
+
+  if (app.firstElementChild?.className !== before) return;
+  window.scrollTo(0, y);
+  const again = keep && document.getElementById(keep.id);
+  if (!again) return;
+  again.focus({ preventScroll: true });
+  if (keep.start !== null) again.setSelectionRange(keep.start, keep.end);
 }
 
 // ---- bootstrap (§8.3) ------------------------------------------------------
 (function boot() {
-  // Ask once whether this visitor may host; the landing page waits for the answer
-  // before offering "I am the HOST", so it never flashes up for everyone else.
+  // asked once; the landing page waits for the answer before offering "I am the HOST", and the
+  // create form for the decorations, so neither flashes up for nothing
   api.getCapabilities().then(({ canHost }) => {
     s.canHost = canHost;
     // only the landing screen depends on it; re-rendering a form would wipe what was typed
     if (!s.id && !s.ended && s.screen === 'landing') render();
   });
+  api.getDecorations().then((decorations) => { s.decorations = decorations; });
 
   let urlCode = '';
   try { urlCode = (new URLSearchParams(location.search).get('s') || '').trim().slice(0, 14); } catch { /* ignore */ }

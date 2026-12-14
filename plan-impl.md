@@ -355,17 +355,20 @@ change is complete.
 | `join(code, parsedJoin)` | – | `waiting` | Adds a participant → `{ participantId, token }`. Emits `participants_changed`. | `NOT_FOUND`, `ALREADY_DRAWN`, `NAME_TAKEN`, `SESSION_FULL` |
 | `authenticate(code, token)` | token | any | → `{ role: 'host'\|'participant', participantId \| null }` or `null` | `NOT_FOUND` |
 | `removeParticipant(code, token, id)` | host | `waiting` | Deletes the participant. Emits `removed`, then `participants_changed`. | `FORBIDDEN`, `ALREADY_DRAWN`, `UNKNOWN_PARTICIPANT`, `CANNOT_REMOVE_HOST` |
-| `draw(code, token)` | host | `waiting` | Sets `state = 'drawn'` **first**, then sets `assignedTo` on everyone. Emits `drawn`. | `FORBIDDEN`, `ALREADY_DRAWN`, `TOO_FEW` |
-| `writeGift(code, token, text)` | participant | `drawn` | Writes or rewrites the gift for the participant's match. Emits `gift_written`. | `FORBIDDEN`, `WRONG_STAGE` |
+| `draw(code, token, deadline)` | host | `waiting` | Sets `state = 'drawn'` **first**, then the deadline and `assignedTo` on everyone. Emits `drawn`. | `FORBIDDEN`, `ALREADY_DRAWN`, `TOO_FEW` |
+| `setDeadline(code, token, deadline)` | host | `drawn` | Moves the deadline. Emits `deadline_changed`. | `FORBIDDEN`, `WRONG_STAGE` |
+| `writeGift(code, token, text)` | participant | `drawn` | Writes or rewrites the gift for the participant's match, before or after the deadline. Emits `gift_written { participantId }` (the giver). | `FORBIDDEN`, `WRONG_STAGE` |
 | `openPresents(code, token)` | host | `drawn` | Sets `state = 'opened'`, shuffles `boardOrder`. Emits `opened`. | `FORBIDDEN`, `WRONG_STAGE`, `GIFTS_MISSING` |
 | `unwrapGift(code, token, giftId)` | host | `opened` | Marks one gift as opened. Emits `gift_unwrapped`. | `FORBIDDEN`, `WRONG_STAGE`, `UNKNOWN_GIFT` |
 | `deliver(code, token)` | host | `opened` | Sets `state = 'delivered'`. Emits `delivered`. | `FORBIDDEN`, `WRONG_STAGE`, `NOT_ALL_OPENED` |
 | `claimGift(code, token)` | participant | `delivered` | Marks the receiver as having claimed their gift. → `{ text }`. Emits `gift_claimed`. | `FORBIDDEN`, `NOT_DELIVERED` |
 | `close(code, token)` | host | any | Deletes the session. Emits `closed { reason: 'host' }`. | `FORBIDDEN`, `NOT_FOUND` |
 | `eventOf(code)` | (caller) | any | → `{ name, theme, banner }` | `NOT_FOUND` |
+| `stageOf(code)` | (caller) | any | → `{ state, deadline }`: what every member may know | `NOT_FOUND` |
 | `hostView(code)` | (caller) | any | → `{ state, expected, participants: [{ id, name, funFact, isHost, claimed }] }` (no tokens, no assignments) | `NOT_FOUND` |
 | `matchFor(code, participantId)` | (caller) | drawn+ | → `{ assignedName, assignedFunFact }` or `null` | `NOT_FOUND` |
 | `ownGift(code, participantId)` | (caller) | delivered | → `{ claimed, text }` or `null` | `NOT_FOUND` |
+| `sentGift(code, participantId)` | (caller) | drawn+ | → the text this participant wrote, or `null` | `NOT_FOUND` |
 | `board(code)` | (caller) | drawn/opened | → `[{ id, opened, text }]` or `[]` | `NOT_FOUND` |
 | `participantName(code, participantId)` | (caller) | any | → string or `null` | |
 | `on(listener)` | – | – | Subscribes. → `unsubscribe()` | |
@@ -374,7 +377,7 @@ change is complete.
 | `exportSession(code)` | – | any | → full session snapshot (tokens, `assignedTo`, gifts) for `persist.js`, or `null` | |
 | `restoreSessions(list)` | – | – | Rehydrates sessions from snapshots at startup. → `[code]` | |
 
-`hostView`, `matchFor`, `ownGift`, `board`, `eventOf` and `participantName` don't
+`hostView`, `matchFor`, `ownGift`, `sentGift`, `board`, `stageOf`, `eventOf` and `participantName` don't
 check authorization themselves. Only `hub` calls them, and only for a socket that
 has already authenticated with the right role (§7.3).
 
@@ -401,8 +404,8 @@ must say so.
           └─────┬──────┘───────────────┘
                 │ draw (host, n ≥ 3)
                 ▼
-          ┌────────────┐  writeGift (givers)
-          │   drawn    │
+          ┌────────────┐  writeGift (givers, also after the deadline)
+          │   drawn    │  setDeadline (host)
           └─────┬──────┘
                 │ openPresents (host, all gifts in)
                 ▼
@@ -427,7 +430,8 @@ must say so.
 { type: 'participants_changed', code }
 { type: 'removed',  code, participantId }
 { type: 'drawn',    code }
-{ type: 'gift_written', code }
+{ type: 'gift_written', code, participantId }   // the giver
+{ type: 'deadline_changed', code }
 { type: 'opened',   code }
 { type: 'gift_unwrapped', code }
 { type: 'delivered', code }
@@ -585,17 +589,24 @@ the host's own card and lets the same fan-out code deliver the host's result.
 |---|---|
 | `participants_changed` | `participants_update` to every socket in `hosts` |
 | `removed { participantId }` | That participant's sockets: send `removed`, then close `4011`. Drop them from the registry. |
-| `drawn` | Every socket in `members[pid]`: `match` (`matchFor(pid)`). Broadcast `board` and `participants_update` to everyone. |
-| `gift_written`, `opened`, `gift_unwrapped` | Broadcast `board` and `participants_update` to everyone. |
-| `delivered` | Broadcast `board` and `participants_update` to everyone. Every socket in `members[pid]`: `own_gift` (`ownGift(pid)`). |
+| `drawn` | Every socket in `members[pid]`: `match` (`matchFor(pid)`). `stage` to everyone; `participants_update` and `board` to hosts. |
+| `gift_written { participantId }` | The giver's sockets: `sent_gift`. `participants_update` and `board` to hosts. |
+| `opened` | `stage` to everyone; `participants_update` and `board` to hosts. |
+| `gift_unwrapped` | `participants_update` and `board` to hosts. |
+| `deadline_changed` | `stage` to everyone. |
+| `delivered` | `stage` to everyone; `participants_update` and `board` to hosts. Every socket in `members[pid]`: `own_gift` (`ownGift(pid)`). |
 | `gift_claimed { participantId }` | That participant's sockets: `own_gift` (`ownGift(pid)`). Broadcast `participants_update` to hosts. |
 | `closed { reason }` | Every socket in the room: `session_closed { reason }`, then close `4010`. Delete the room. |
 
 ### 7.5 Welcome sequence (on successful auth)
 
-- **Host:** `welcome`, then `participants_update`, then `board`.
-- **Participant:** `welcome`, then `board`. If the state is `drawn`/`opened`:
-  `match`. If the state is `delivered`: `own_gift`.
+- **Everyone:** `welcome`, then `stage`.
+- **Host:** then `participants_update` and `board`.
+- **Anyone with a participantId** (a participating host too): `match` once drawn,
+  `sent_gift` once they have written, `own_gift` once delivered.
+
+The board, its counts and every opened gift go to hosts only. A participant
+never learns anything about other people's gifts, not even how many are in.
 
 This one sequence handles first connect, refresh, reconnect, and being
 offline at draw time.
@@ -626,7 +637,7 @@ All frames are UTF-8 JSON objects with a string `type` field.
 |---|---|---|---|
 | `POST` | `/api/sessions` | `{ participate?: boolean, name?, funFact?, eventName?, theme?, banner? }` | `201 { code, hostToken, participantId: string \| null }` |
 | `POST` | `/api/sessions/:code/join` | `{ name: string, funFact?: string }` | `201 { code, participantId, token }` (`code` comes back normalized) |
-| `GET`  | `/api/sessions/:code/result?token=...` | – | `200 { text }` or `404 NOT_FOUND` — see §6.8 |
+| `GET`  | `/api/sessions/:code/result?token=...` | – | `200 { assignedName, assignedFunFact, text, sent }` or `404 NOT_FOUND` — see §6.8 |
 | `GET`  | `/api/capabilities` | – | `200 { canHost: boolean }` |
 | `GET`  | `/api/decorations` | – | `200 { themes, banners }` |
 | `GET`  | `/api/banners/:name` | – | `200` (image) or `404` |
@@ -642,7 +653,8 @@ Client → server:
 
 ```ts
 { type: 'auth', code: string, token: string }          // must be first
-{ type: 'start_draw' }                                  // host
+{ type: 'start_draw', deadline: number }                // host; epoch ms, future, within a year
+{ type: 'set_deadline', deadline: number }              // host, while gifts are written
 { type: 'write_gift', text: string }                    // participant
 { type: 'open_presents' }                               // host
 { type: 'unwrap_gift', id: string }                     // host
@@ -659,14 +671,17 @@ Server → client:
   state: 'waiting'|'drawn'|'opened'|'delivered', participantId: string|null, name: string|null,
   event: { name: string|null, theme: string|null, banner: string|null } }
 
+{ type: 'stage', state: string, deadline: number|null }  // everyone
+
 { type: 'participants_update', state: string, expected: number,
   participants: { id: string, name: string, funFact: string,
                   isHost: boolean, connected: boolean, claimed: boolean }[] }  // hosts only
 
 { type: 'board', state: string, expected: number,
-  boxes: { id: string, opened: boolean, text: string|null }[] }
+  boxes: { id: string, opened: boolean, text: string|null }[] }   // hosts only
 
 { type: 'match', assignedName: string, assignedFunFact: string }  // own match only
+{ type: 'sent_gift', text: string }                              // the gift this person wrote
 { type: 'own_gift', claimed: boolean, text: string|null }         // own gift after delivery
 { type: 'removed' }
 { type: 'session_closed', reason: 'host' }
@@ -676,7 +691,8 @@ Server → client:
 **Invariant (asserted in tests):** no server frame ever contains a `token`
 other than in the HTTP response to its owner. No frame ever contains an
 `assignedTo` field. A socket only ever receives the `match` for its own
-`participantId`, and only its own `own_gift`.
+`participantId`, and only its own `sent_gift` and `own_gift`. Only a host
+socket ever receives `board`.
 
 ### 8.3 Client identity storage (`public/js/identity.js`)
 
@@ -711,28 +727,34 @@ app still works, just without resuming.
 
 ### 8.4 Client view state machine (`public/js/main.js`)
 
-The browser client is not yet updated for the gift stages. This section
-describes the intended behavior once updated.
-
 ```
 landing ──Host──► hostCreate ──POST ok──► hostRoom(waiting) ──drawn──► hostRoom(drawn) ──opened──► hostRoom(opened) ──delivered──► hostRoom(delivered)
    │
-   └─Participant─► join ──POST ok──► waiting ──match──► writing ──opened──► watching ──own_gift──► delivered(box closed) ──tap──► delivered(opened)
+   └─Participant─► join ──POST ok──► waiting ──match──► writing ──opened──► waiting for delivery ──own_gift──► delivered(box closed) ──tap──► delivered(opened)
 any ──terminal close (delivered, result found in archive)──► ended(message + gift)
 any ──terminal close (otherwise)──► ended(message)
 ```
 
 - The view is derived from `(role, server state, local flags)`. The client
   never assumes state the server hasn't confirmed.
-- On the host, the board shows wrapped boxes (drawn), unwrapping boxes
-  (opened), and a list of receivers (delivered).
-- On a participant, `match` shows who to write for. The board shows the gift
-  count. Once opened, the participant watches boxes unwrap. Once delivered,
-  the participant sees one wrapped gift of their own and taps to open it.
+- On the host, the board shows one wrapped box per gift and "N more gifts
+  expected" / "All in" (drawn); the host unwraps them one at a time and each
+  plays in the gift dialog (opened); after delivery each card shows "gift
+  waiting" or "gift opened".
+- On a participant, `match` shows who to write for, the deadline and a
+  countdown; after the deadline the page teases the latecomer, and still saves.
+  Once opened, the participant waits; once delivered, they see one wrapped gift
+  of their own and tap to open it. A participant never sees the board.
 - The Draw button is enabled when `participants.length >= 3 && state === 'waiting'`.
-  It opens a native `<dialog>` that asks "Draw for N people? No one else can
-  join after this." On confirm it sends `start_draw` and disables the button
-  until a response arrives.
+  It opens a native `<dialog>` asking for the deadline (a week ahead at 18:00
+  suggested). On confirm it sends `start_draw { deadline }` and disables the
+  button until the `stage` frame arrives.
+- Animations follow server frames, never local guesses: a box that turns from
+  wrapped to opened on the host's board plays the unwrap; `stage` moving from
+  `opened` to `delivered` plays the delivery shuffle; `own_gift` turning claimed
+  plays the unwrap of one's own gift.
+- Messages re-render the page while someone types: the focused field, its
+  selection and the scroll position come back when the same view does.
 
 ### 8.5 WS client (`public/js/socket.js`)
 
@@ -762,6 +784,18 @@ export function el(tag, props = {}, ...children) {
 **Rule:** `innerHTML`, `outerHTML`, `insertAdjacentHTML`, and `document.write`
 aren't used anywhere in `public/js/`. A unit test greps for them and fails if
 it finds one (§11.4).
+
+### 8.7 Gift boxes and the gift dialog (`public/js/presents.js`)
+
+- `giftBox({ opened, label, onOpen, big, disabled })`: box, lid and SVG bow; an
+  opened gift keeps its box with the lid tipped open. A button when it has `onOpen`.
+- `createGiftDialog()`: one modal. `show(text, { unwrap })` shakes the box, lifts
+  the lid, then the text fills the dialog and scrolls inside it. A click outside
+  or Escape closes it and cancels an unwrap still playing. Animations use the Web
+  Animations API, so the sequence follows their `finished` promises, not timers.
+- `prepareDelivery(boxes).play(target)`: copies the board's boxes into a layer of
+  their own, shuffles them and sends them into `target`. Purely visual; the order
+  is random on every screen and says nothing about who gets which gift.
 
 ---
 
@@ -1117,9 +1151,7 @@ Uses a real SQLite file in a temp directory (`fs.mkdtempSync`), never
 ### 11.5 E2E (`test/e2e/flow.test.js`, Playwright)
 
 Run with `npx playwright install chromium` once, then `npm run test:e2e`.
-Currently out of date until the client is updated for the gift stages.
 
-When updated:
 - Start the server on port 0 and launch Chromium headless.
 - Use 4 **separate browser contexts**, so each has its own storage: the host
   (participating) and three participants, one of them named
@@ -1128,9 +1160,12 @@ When updated:
   `/?s=<CODE>`. The host's list shows 4 cards, and the XSS name appears as
   literal text in the DOM (`textContent` matches, and there's no `img`
   element in the list).
-- The host clicks Draw and confirms. Each participant writes a gift. The host
-  opens presents, unwraps each, then delivers. Each participant opens their
-  own gift.
+- The host clicks Draw and confirms the suggested deadline. Each participant writes a
+  gift; no participant page ever shows a board or a counter. The host opens presents,
+  unwraps each, then delivers. Each participant opens their own gift and gets exactly
+  the one written for them.
+- A participant whose clock (Playwright's fake clock) passes the deadline gets the late
+  lines and can still save. The host moves the deadline and the participant sees it.
 - Reload one participant page. The same gift is shown, with no new draw.
 - In every context, `window.__xss` is undefined.
 - The shared test server runs with `DB_PATH` set (a temp sqlite file), so the
@@ -1235,7 +1270,7 @@ than 60 s (heartbeats every 30 s keep them alive).
 | 7 | `hub.js` + `ws.test.js` | The §11.3 WS matrix is green, including privacy and race |
 | 8 | Frontend: `dom`, `identity`, `api`, `socket`, `views`, `main` | Manual flow works in 4 browser profiles, and the static guard test is green |
 | 9 | `reveal.js`, CSS, animations, `prefers-reduced-motion` | Works on a phone-sized viewport |
-| 10 | Playwright E2E | `npm run test:all` is green (currently out of date) |
+| 10 | Playwright E2E | `npm run test:all` is green |
 | 11 | Dockerfile + compose | `docker build --target test .` passes, and `/healthz` is OK through port 81 |
 | 12 | Pre-event checklist (`plan.md`) on the real server | Dry run done from a second machine and a phone |
 

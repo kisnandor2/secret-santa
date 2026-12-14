@@ -4,6 +4,9 @@ import { createStore } from '../src/store.js';
 import { seededRandomInt } from './helpers/rng.js';
 import { person, hostInput } from './helpers/fixtures.js';
 
+// the store trusts its callers on the deadline; any instant will do here
+const DEADLINE = 1000 + 7 * 86_400_000;
+
 const counter = (prefix) => { let n = 0; return () => `${prefix}${++n}`; };
 const codeSeq = () => { let n = 0; return () => `W${n++}-${100 + n}`; };
 
@@ -46,7 +49,7 @@ const STAGES = ['waiting', 'drawn', 'opened', 'delivered'];
 // advances from the session's current stage, so a test can walk the stages one step at a time
 const toStage = (store, r, stage) => {
   const steps = {
-    drawn: () => store.draw(r.c, r.hostToken),
+    drawn: () => store.draw(r.c, r.hostToken, DEADLINE),
     opened: () => {
       for (const g of r.guests) store.writeGift(r.c, g.token, `gift from ${g.name}`);
       if (r.hostPid) store.writeGift(r.c, r.hostToken, 'gift from host');
@@ -162,7 +165,7 @@ describe('store', () => {
       throwsCode(() => store.join('NOPE-123', person('Bob')), 'NOT_FOUND');
 
       const drawn = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(drawn.c, drawn.hostToken);
+      store.draw(drawn.c, drawn.hostToken, DEADLINE);
       throwsCode(() => store.join(drawn.c, person('Zed')), 'ALREADY_DRAWN');
 
       const full = room(store, { names: ['Bob', 'Cy'] });
@@ -236,7 +239,7 @@ describe('store', () => {
       events.length = 0;
       throwsCode(() => store.removeParticipant(r.c, r.hostToken, r.hostPid), 'CANNOT_REMOVE_HOST');
       assert.deepEqual(events, []);
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       throwsCode(() => store.removeParticipant(r.c, r.hostToken, r.guests[0].participantId), 'ALREADY_DRAWN');
       assert.equal(store.hostView(r.c).participants.length, 3);
     });
@@ -246,31 +249,31 @@ describe('store', () => {
     it('thresholds', () => {
       const store = make();
       const ok = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(ok.c, ok.hostToken);
+      store.draw(ok.c, ok.hostToken, DEADLINE);
       assert.equal(store.hostView(ok.c).state, 'drawn');
 
       const few = room(store, { participate: false, names: ['Bob', 'Cy'] });
-      throwsCode(() => store.draw(few.c, few.hostToken), 'TOO_FEW');
+      throwsCode(() => store.draw(few.c, few.hostToken, DEADLINE), 'TOO_FEW');
       assert.equal(store.hostView(few.c).state, 'waiting');
 
       const enough = room(store, { participate: false, names: ['Bob', 'Cy', 'Di'] });
-      store.draw(enough.c, enough.hostToken);
+      store.draw(enough.c, enough.hostToken, DEADLINE);
       assert.equal(store.hostView(enough.c).state, 'drawn');
     });
 
     it('check order: NOT_FOUND, FORBIDDEN, ALREADY_DRAWN, TOO_FEW', () => {
       const store = make();
-      throwsCode(() => store.draw('NOPE-123', 'x'), 'NOT_FOUND');
+      throwsCode(() => store.draw('NOPE-123', 'x', DEADLINE), 'NOT_FOUND');
       const few = room(store, { names: ['Bob'] });
-      throwsCode(() => store.draw(few.c, few.guests[0].token), 'FORBIDDEN');
-      throwsCode(() => store.draw(few.c, few.hostToken), 'TOO_FEW');
+      throwsCode(() => store.draw(few.c, few.guests[0].token, DEADLINE), 'FORBIDDEN');
+      throwsCode(() => store.draw(few.c, few.hostToken, DEADLINE), 'TOO_FEW');
       const full = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(full.c, full.hostToken);
-      throwsCode(() => store.draw(full.c, full.guests[0].token), 'FORBIDDEN');
+      store.draw(full.c, full.hostToken, DEADLINE);
+      throwsCode(() => store.draw(full.c, full.guests[0].token, DEADLINE), 'FORBIDDEN');
       for (const stage of ['drawn', 'opened', 'delivered']) {
         const r = room(store, { names: ['Bob', 'Cy'] });
         toStage(store, r, stage);
-        throwsCode(() => store.draw(r.c, r.hostToken), 'ALREADY_DRAWN');
+        throwsCode(() => store.draw(r.c, r.hostToken, DEADLINE), 'ALREADY_DRAWN');
       }
     });
 
@@ -282,7 +285,7 @@ describe('store', () => {
       store.on((e) => {
         if (e.type === 'drawn') atEmit = { state: store.hostView(r.c).state, match: store.matchFor(r.c, r.hostPid) };
       });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       assert.deepEqual(events, [{ type: 'drawn', code: r.c }]);
       assert.equal(atEmit.state, 'drawn');
       assert.ok(atEmit.match);
@@ -291,10 +294,10 @@ describe('store', () => {
     it('a second draw gives ALREADY_DRAWN and changes nothing', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy', 'Di'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       const before = store.exportSession(r.c);
       events.length = 0;
-      throwsCode(() => store.draw(r.c, r.hostToken), 'ALREADY_DRAWN');
+      throwsCode(() => store.draw(r.c, r.hostToken, DEADLINE), 'ALREADY_DRAWN');
       assert.deepEqual(store.exportSession(r.c), before);
       assert.deepEqual(events, []);
     });
@@ -302,7 +305,7 @@ describe('store', () => {
     it('an opted-out host never appears as giver or receiver', () => {
       const store = make();
       const r = room(store, { participate: false, names: ['Bob', 'Cy', 'Di', 'Ed'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       const names = new Set(['Bob', 'Cy', 'Di', 'Ed']);
       assert.equal(store.hostView(r.c).participants.some((p) => p.isHost), false);
       for (const g of r.guests) {
@@ -316,7 +319,7 @@ describe('store', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy', 'Di', 'Ed'] });
       const funFacts = new Map([['Host', 'hf'], ...r.guests.map((g) => [g.name, `fact ${g.name}`])]);
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       const view = store.hostView(r.c).participants;
       const received = new Set();
       for (const p of view) {
@@ -346,7 +349,7 @@ describe('store', () => {
     it('null for unknown participants, NOT_FOUND for unknown sessions', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       assert.equal(store.matchFor(r.c, 'nobody'), null);
       throwsCode(() => store.matchFor('NOPE-123', r.hostPid), 'NOT_FOUND');
     });
@@ -355,7 +358,7 @@ describe('store', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy', 'Di'] });
       store.removeParticipant(r.c, r.hostToken, r.guests[0].participantId);
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       assert.equal(store.matchFor(r.c, r.guests[0].participantId), null);
     });
   });
@@ -364,10 +367,10 @@ describe('store', () => {
     it('a participant writes their gift text and emits gift_written', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       events.length = 0;
       store.writeGift(r.c, r.guests[0].token, 'a coffee mug');
-      assert.deepEqual(events, [{ type: 'gift_written', code: r.c }]);
+      assert.deepEqual(events, [{ type: 'gift_written', code: r.c, participantId: r.guests[0].participantId }]);
       const exported = store.exportSession(r.c);
       const bobGift = exported.gifts.find((g) => g.giverId === r.guests[0].participantId);
       assert.equal(bobGift.text, 'a coffee mug');
@@ -377,7 +380,7 @@ describe('store', () => {
     it('rewriting a gift updates the text but keeps the same id', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       store.writeGift(r.c, r.guests[0].token, 'first');
       const exported = store.exportSession(r.c);
       const id1 = exported.gifts.find((g) => g.giverId === r.guests[0].participantId).id;
@@ -407,7 +410,7 @@ describe('store', () => {
     it('moves to opened, sets boardOrder and emits opened', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       for (const g of r.guests) store.writeGift(r.c, g.token, `gift from ${g.name}`);
       store.writeGift(r.c, r.hostToken, 'gift from host');
       events.length = 0;
@@ -424,7 +427,7 @@ describe('store', () => {
       for (let seed = 1; seed <= 20; seed++) {
         const store = make({ randomInt: seededRandomInt(seed) });
         const r = room(store, { names: ['Bob', 'Cy', 'Di', 'Ed', 'Fi'] });
-        store.draw(r.c, r.hostToken);
+        store.draw(r.c, r.hostToken, DEADLINE);
         for (const g of r.guests) store.writeGift(r.c, g.token, `gift from ${g.name}`);
         store.writeGift(r.c, r.hostToken, 'gift from host');
         store.openPresents(r.c, r.hostToken);
@@ -439,7 +442,7 @@ describe('store', () => {
       throwsCode(() => store.openPresents('NOPE-123', 'x'), 'NOT_FOUND');
       const r = room(store, { names: ['Bob', 'Cy'] });
       throwsCode(() => store.openPresents(r.c, r.hostToken), 'WRONG_STAGE');
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       throwsCode(() => store.openPresents(r.c, r.guests[0].token), 'FORBIDDEN');
       throwsCode(() => store.openPresents(r.c, r.hostToken), 'GIFTS_MISSING');
       store.writeGift(r.c, r.guests[0].token, 'gift');
@@ -590,7 +593,7 @@ describe('store', () => {
     it('during drawn: gifts sorted by id, text hidden', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       store.writeGift(r.c, r.guests[0].token, 'gift A');
       store.writeGift(r.c, r.guests[1].token, 'gift B');
       store.writeGift(r.c, r.hostToken, 'gift C');
@@ -639,7 +642,7 @@ describe('store', () => {
       assert.equal(view1.state, 'waiting');
       assert.equal(view1.expected, 3);
       assert.equal(view1.participants.length, 3);
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       const view2 = store.hostView(r.c);
       assert.equal(view2.state, 'drawn');
       assert.equal(view2.expected, 3);
@@ -659,7 +662,7 @@ describe('store', () => {
     it('never carries tokens, keys or assignments, and returns copies', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       const view = store.hostView(r.c);
       const json = JSON.stringify(view);
       for (const key of ['token', 'nameKey', 'assignedTo']) assert.ok(!json.includes(key), key);
@@ -723,6 +726,78 @@ describe('store', () => {
     });
   });
 
+  describe('deadline', () => {
+    it('the draw sets it; stageOf shows it to everyone with the state', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      assert.deepEqual(store.stageOf(r.c), { state: 'waiting', deadline: null });
+      toStage(store, r, 'drawn');
+      assert.deepEqual(store.stageOf(r.c), { state: 'drawn', deadline: DEADLINE });
+      toStage(store, r, 'delivered');
+      assert.deepEqual(store.stageOf(r.c), { state: 'delivered', deadline: DEADLINE });
+      throwsCode(() => store.stageOf('NOPE-123'), 'NOT_FOUND');
+    });
+
+    it('setDeadline moves it while gifts are written, and emits deadline_changed', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      events.length = 0;
+      store.setDeadline(r.c, r.hostToken, DEADLINE + 1);
+      assert.equal(store.stageOf(r.c).deadline, DEADLINE + 1);
+      assert.deepEqual(events, [{ type: 'deadline_changed', code: r.c }]);
+    });
+
+    it('setDeadline errors: NOT_FOUND, FORBIDDEN, WRONG_STAGE before the draw and after opening', () => {
+      const store = make();
+      throwsCode(() => store.setDeadline('NOPE-123', 'x', DEADLINE), 'NOT_FOUND');
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      throwsCode(() => store.setDeadline(r.c, r.hostToken, DEADLINE), 'WRONG_STAGE');
+      toStage(store, r, 'drawn');
+      throwsCode(() => store.setDeadline(r.c, r.guests[0].token, DEADLINE), 'FORBIDDEN');
+      toStage(store, r, 'opened');
+      throwsCode(() => store.setDeadline(r.c, r.hostToken, DEADLINE), 'WRONG_STAGE');
+      assert.equal(store.stageOf(r.c).deadline, DEADLINE);
+    });
+
+    it('a gift written after the deadline is still accepted', () => {
+      const store = make({ now: () => DEADLINE + 86_400_000 });
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      store.draw(r.c, r.hostToken, DEADLINE);
+      store.writeGift(r.c, r.guests[0].token, 'fashionably late');
+      assert.equal(store.sentGift(r.c, r.guests[0].participantId), 'fashionably late');
+    });
+
+    it('survives export and restore', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      const snap = store.exportSession(r.c);
+      assert.equal(snap.deadline, DEADLINE);
+      const fresh = make();
+      fresh.restoreSessions([snap]);
+      assert.deepEqual(fresh.stageOf(r.c), { state: 'drawn', deadline: DEADLINE });
+    });
+  });
+
+  describe('sentGift', () => {
+    it('null until written, then the latest text, in every later stage', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      const bob = r.guests[0];
+      assert.equal(store.sentGift(r.c, bob.participantId), null);
+      toStage(store, r, 'drawn');
+      assert.equal(store.sentGift(r.c, bob.participantId), null);
+      store.writeGift(r.c, bob.token, 'first');
+      store.writeGift(r.c, bob.token, 'second');
+      assert.equal(store.sentGift(r.c, bob.participantId), 'second');
+      toStage(store, r, 'delivered');
+      assert.equal(store.sentGift(r.c, bob.participantId), `gift from ${bob.name}`);
+      assert.equal(store.sentGift(r.c, 'nobody'), null);
+      throwsCode(() => store.sentGift('NOPE-123', bob.participantId), 'NOT_FOUND');
+    });
+  });
+
   describe('exportSession and restoreSessions', () => {
     it('exportSession returns the full state as copies, or null', () => {
       const store = make();
@@ -731,7 +806,7 @@ describe('store', () => {
       const created = store.createSession(hostInput({ event }));
       store.join(created.code, person('Bob', 'fact Bob'));
       store.join(created.code, person('Cy', 'fact Cy'));
-      store.draw(created.code, created.hostToken);
+      store.draw(created.code, created.hostToken, DEADLINE);
       for (const p of store.hostView(created.code).participants) {
         const token = tokenOf(store, created.code, p.id);
         store.writeGift(created.code, token, `gift from ${p.name}`);
@@ -773,7 +848,7 @@ describe('store', () => {
     it('restored sessions keep working', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
-      store.draw(r.c, r.hostToken);
+      store.draw(r.c, r.hostToken, DEADLINE);
       store.writeGift(r.c, r.guests[0].token, 'gift A');
       const fresh = make();
       fresh.restoreSessions([store.exportSession(r.c)]);

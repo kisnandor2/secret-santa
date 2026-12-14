@@ -5,6 +5,7 @@ import { startTestServer } from './helpers/server.js';
 import { openSocket, closeAllClients, createSession, joinSession, setupRoom } from './helpers/wsClient.js';
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const soon = () => Date.now() + 86_400_000;
 
 // polls a server-side condition that settles asynchronously, such as a closed socket leaving the registry
 async function eventually(check, { timeout = 1000 } = {}) {
@@ -21,7 +22,7 @@ const members = (room) => (room.host.pid ? [room.host, ...room.people] : room.pe
 // each stage helper waits for the frame that proves the stage was reached, never for "the next" frame,
 // which may be an older one still unread
 async function drawRoom(room) {
-  room.host.ws.send({ type: 'start_draw' });
+  room.host.ws.send({ type: 'start_draw', deadline: soon() });
   for (const m of members(room)) await m.ws.waitFor('match', () => true);
   await room.host.ws.waitFor('board', (b) => b.state === 'drawn');
 }
@@ -60,7 +61,7 @@ describe('ws hub', () => {
   describe('auth', () => {
     it('missing auth message closes 4001', async () => {
       const c = await openSocket(srv.wsUrl);
-      c.send({ type: 'start_draw' });
+      c.send({ type: 'start_draw', deadline: soon() });
       const { code, reason } = await c.closed;
       assert.equal(code, 4001);
       assert.equal(reason, 'auth required');
@@ -109,6 +110,7 @@ describe('ws hub', () => {
       assert.equal(w.name, 'Host');
       assert.equal(w.state, 'waiting');
       assert.ok(w.event);
+      assert.deepEqual(await c.next('stage'), { type: 'stage', state: 'waiting', deadline: null });
       await c.next('participants_update');
       await c.next('board');
     });
@@ -121,7 +123,9 @@ describe('ws hub', () => {
       assert.equal(w.role, 'participant');
       assert.equal(w.participantId, joined.body.participantId);
       assert.equal(w.name, 'Alice');
-      await c.next('board');
+      assert.deepEqual(await c.next('stage'), { type: 'stage', state: 'waiting', deadline: null });
+      await c.none('board');
+      await c.none('participants_update');
     });
 
     it('message before auth is treated as auth', async () => {
@@ -141,7 +145,7 @@ describe('ws hub', () => {
 
     it('non-auth message object before auth closes with 4001', async () => {
       const c = await openSocket(srv.wsUrl);
-      c.send({ type: 'start_draw' });
+      c.send({ type: 'start_draw', deadline: soon() });
       const { code } = await c.closed;
       assert.equal(code, 4001);
     });
@@ -201,7 +205,7 @@ describe('ws hub', () => {
   describe('authz', () => {
     it('participant sending start_draw gets FORBIDDEN', async () => {
       const room = await setupRoom(srv, { guests: 3 });
-      room.people[0].ws.send({ type: 'start_draw' });
+      room.people[0].ws.send({ type: 'start_draw', deadline: soon() });
       const e = await room.people[0].ws.next('error');
       assert.equal(e.error, 'FORBIDDEN');
       assert.equal(e.re, 'start_draw');
@@ -256,7 +260,7 @@ describe('ws hub', () => {
 
     it('TOO_FEW with less than 3 participants', async () => {
       const room = await setupRoom(srv, { guests: 1 });
-      room.host.ws.send({ type: 'start_draw' });
+      room.host.ws.send({ type: 'start_draw', deadline: soon() });
       const e = await room.host.ws.next('error');
       assert.equal(e.error, 'TOO_FEW');
       assert.equal(e.re, 'start_draw');
@@ -265,7 +269,7 @@ describe('ws hub', () => {
     it('ALREADY_DRAWN after first draw', async () => {
       const room = await setupRoom(srv, { guests: 2 });
       await drawRoom(room);
-      room.host.ws.send({ type: 'start_draw' });
+      room.host.ws.send({ type: 'start_draw', deadline: soon() });
       const e = await room.host.ws.next('error');
       assert.equal(e.error, 'ALREADY_DRAWN');
       assert.equal(e.re, 'start_draw');
@@ -277,7 +281,8 @@ describe('ws hub', () => {
       const room = await setupRoom(srv, { guests: 2 });
       await drawRoom(room);
       room.people[0].ws.send({ type: 'write_gift', text: 'my gift' });
-      const b = await room.people[0].ws.waitFor('board', (x) => x.boxes.length === 1);
+      assert.equal((await room.people[0].ws.next('sent_gift')).text, 'my gift');
+      const b = await room.host.ws.waitFor('board', (x) => x.boxes.length === 1);
       assert.equal(b.boxes[0].opened, false);
       assert.equal(b.boxes[0].text, null);
     });
@@ -448,16 +453,19 @@ describe('ws hub', () => {
   });
 
   describe('broadcasts: drawn', () => {
-    it('sends match to participants, board to everyone, participants_update to hosts', async () => {
+    it('sends match and stage to members, board and participants_update to hosts', async () => {
       const room = await setupRoom(srv, { guests: 2 });
-      room.host.ws.send({ type: 'start_draw' });
+      const deadline = soon();
+      room.host.ws.send({ type: 'start_draw', deadline });
       await room.host.ws.waitFor('participants_update', (u) => u.state === 'drawn');
+      await room.host.ws.waitFor('board', (b) => b.state === 'drawn' && b.boxes.length === 0);
       for (const m of members(room)) {
         const match = await m.ws.waitFor('match', () => true);
         assert.equal(typeof match.assignedName, 'string');
         assert.notEqual(match.assignedName, m.name);
-        await m.ws.waitFor('board', (b) => b.state === 'drawn' && b.boxes.length === 0);
+        await m.ws.waitFor('stage', (x) => x.state === 'drawn' && x.deadline === deadline);
       }
+      for (const p of room.people) await p.ws.none('board');
     });
 
     it('an opted-out host gets the board but no match', async () => {
@@ -468,28 +476,105 @@ describe('ws hub', () => {
   });
 
   describe('broadcasts: gift_written, opened, gift_unwrapped', () => {
-    it('gift_written sends board to everyone', async () => {
+    it('gift_written sends the board to hosts and the text back to its giver only', async () => {
       const room = await setupRoom(srv, { guests: 2 });
       await drawRoom(room);
-      room.host.ws.send({ type: 'write_gift', text: 'my gift' });
-      for (const m of members(room)) await m.ws.waitFor('board', (b) => b.boxes.length === 1);
+      room.people[0].ws.send({ type: 'write_gift', text: 'my gift' });
+      await room.host.ws.waitFor('board', (b) => b.boxes.length === 1);
+      assert.equal((await room.people[0].ws.next('sent_gift')).text, 'my gift');
+      await room.people[1].ws.none('sent_gift');
+      await room.host.ws.none('sent_gift');
+      for (const p of room.people) await p.ws.none('board');
     });
 
-    it('opened sends board to everyone', async () => {
+    it('opened sends the board to hosts and only the stage to participants', async () => {
       const room = await setupRoom(srv, { guests: 2 });
       await openAll(room);
-      for (const p of room.people) await p.ws.waitFor('board', (b) => b.state === 'opened');
+      for (const p of room.people) {
+        await p.ws.waitFor('stage', (x) => x.state === 'opened');
+        await p.ws.none('board');
+      }
     });
 
-    it('gift_unwrapped sends board to everyone', async () => {
+    it('gift_unwrapped sends the opened text to hosts and nothing to participants', async () => {
       const room = await setupRoom(srv, { guests: 2 });
       const opened = await openAll(room);
       const { id } = opened.boxes[0];
+      const frames = room.people.map((p) => p.ws.messages.length);
       room.host.ws.send({ type: 'unwrap_gift', id });
-      for (const m of members(room)) {
-        const b = await m.ws.waitFor('board', (x) => x.boxes.find((box) => box.id === id)?.opened);
-        assert.match(b.boxes.find((box) => box.id === id).text, /^gift from /);
-      }
+      const b = await room.host.ws.waitFor('board', (x) => x.boxes.find((box) => box.id === id)?.opened);
+      assert.match(b.boxes.find((box) => box.id === id).text, /^gift from /);
+      await wait(150); // a negative check needs a window
+      room.people.forEach((p, i) => assert.equal(p.ws.messages.length, frames[i]));
+    });
+  });
+
+  describe('deadline', () => {
+    it('start_draw without a deadline gives INVALID_INPUT and does not draw', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      room.host.ws.send({ type: 'start_draw' });
+      const e = await room.host.ws.next('error');
+      assert.equal(e.error, 'INVALID_INPUT');
+      assert.equal(e.re, 'start_draw');
+      await room.people[0].ws.none('match');
+    });
+
+    it('start_draw with a past deadline gives INVALID_INPUT', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      room.host.ws.send({ type: 'start_draw', deadline: Date.now() - 1000 });
+      assert.equal((await room.host.ws.next('error')).error, 'INVALID_INPUT');
+    });
+
+    it('a reconnecting member gets the stage with its deadline', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      const deadline = soon();
+      room.host.ws.send({ type: 'start_draw', deadline });
+      await room.people[0].ws.waitFor('stage', (x) => x.state === 'drawn');
+      const again = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.people[0].token } });
+      await again.next('welcome');
+      assert.deepEqual(await again.next('stage'), { type: 'stage', state: 'drawn', deadline });
+    });
+
+    it('set_deadline moves the deadline for everyone', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      const later = soon() + 86_400_000;
+      room.host.ws.send({ type: 'set_deadline', deadline: later });
+      for (const m of [room.host, ...room.people]) await m.ws.waitFor('stage', (x) => x.deadline === later);
+    });
+
+    it('set_deadline errors: FORBIDDEN for a participant, WRONG_STAGE outside writing, INVALID_INPUT for a bad value', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      room.host.ws.send({ type: 'set_deadline', deadline: soon() });
+      assert.equal((await room.host.ws.next('error')).error, 'WRONG_STAGE');
+      await drawRoom(room);
+      room.people[0].ws.send({ type: 'set_deadline', deadline: soon() });
+      assert.equal((await room.people[0].ws.next('error')).error, 'FORBIDDEN');
+      room.host.ws.send({ type: 'set_deadline', deadline: 'tomorrow' });
+      const e = await room.host.ws.next('error');
+      assert.equal(e.error, 'INVALID_INPUT');
+      assert.equal(e.re, 'set_deadline');
+    });
+  });
+
+  describe('sent_gift', () => {
+    it('a reconnecting giver gets their own gift text back', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      room.people[0].ws.send({ type: 'write_gift', text: 'line one\nline two' });
+      await room.people[0].ws.next('sent_gift');
+      const again = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.people[0].token } });
+      await again.next('welcome');
+      assert.equal((await again.next('sent_gift')).text, 'line one\nline two');
+    });
+
+    it('nobody gets a sent_gift before writing', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      const again = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.people[0].token } });
+      await again.next('welcome');
+      await again.next('match');
+      await again.none('sent_gift');
     });
   });
 
@@ -672,6 +757,7 @@ describe('ws hub', () => {
         dispose: () => {},
         authenticate: () => ({ role: 'host', participantId: null }),
         hostView: () => ({ state: 'waiting', expected: 0, participants: [] }),
+        stageOf: () => ({ state: 'waiting', deadline: null }),
         board: () => [],
         eventOf: () => ({ name: null, theme: null, banner: null }),
         draw: () => { throw new Error('boom'); },
@@ -680,7 +766,7 @@ describe('ws hub', () => {
       try {
         const c = await openSocket(srv.wsUrl, { auth: { code: 'FROSTY-100', token: 'any-token' } });
         await c.next('welcome');
-        c.send({ type: 'start_draw' });
+        c.send({ type: 'start_draw', deadline: soon() });
         const e = await c.next('error');
         assert.equal(e.error, 'INTERNAL');
         assert.equal(e.message, 'Something went wrong.');

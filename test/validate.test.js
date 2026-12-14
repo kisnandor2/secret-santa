@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizeCode, parseName, parseFunFact, parseEventName, parseTheme, parseBanner,
-  parseGiftText, parseJoinBody, parseCreateBody, BANNER_NAME,
+  parseGiftText, parseDeadline, parseJoinBody, parseCreateBody, BANNER_NAME,
 } from '../src/validate.js';
 import { AppError } from '../src/errors.js';
 
@@ -311,5 +311,30 @@ describe('BANNER_NAME regex', () => {
     assert.ok(!BANNER_NAME.test('../evil.png'));
     assert.ok(!BANNER_NAME.test('no-extension'));
     assert.ok(!BANNER_NAME.test('x'.repeat(65) + '.png'));
+  });
+});
+
+describe('parseDeadline', () => {
+  const now = 1_000_000;
+  const YEAR = 366 * 86_400_000;
+
+  it('returns a future instant up to a year ahead', () => {
+    assert.equal(parseDeadline(now + 1, { now }), now + 1);
+    assert.equal(parseDeadline(now + YEAR, { now }), now + YEAR);
+  });
+
+  it('rejects now and the past', () => {
+    assert.throws(() => parseDeadline(now, { now }), { code: 'INVALID_INPUT', message: 'The deadline must be in the future.' });
+    assert.throws(() => parseDeadline(now - 1, { now }), { code: 'INVALID_INPUT' });
+  });
+
+  it('rejects more than a year ahead', () => {
+    assert.throws(() => parseDeadline(now + YEAR + 1, { now }), { code: 'INVALID_INPUT', message: 'The deadline must be within a year.' });
+  });
+
+  it('rejects anything but a whole number of milliseconds', () => {
+    for (const bad of [undefined, null, '1700000000000', now + 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 2, {}, []]) {
+      assert.throws(() => parseDeadline(bad, { now }), { code: 'INVALID_INPUT', message: 'Pick a date and time for the deadline.' }, String(bad));
+    }
   });
 });

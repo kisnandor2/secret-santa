@@ -382,7 +382,7 @@ change is complete.
 | `remove(code)` | (overview) | any | Deletes without archiving. Emits `closed { reason: 'deleted' }`. | `NOT_FOUND` |
 
 The overview methods take no token: their routes answer the hosting addresses only.
-| `hostView(code)` | (caller) | any | → `{ state, expected, participants: [{ id, name, funFact, isHost, claimed }] }` (no tokens, no assignments) | `NOT_FOUND` |
+| `hostView(code)` | (caller) | any | → `{ state, expected, participants: [{ id, name, isHost, claimed }] }` (no tokens, assignments or fun facts) | `NOT_FOUND` |
 | `matchFor(code, participantId)` | (caller) | drawn+ | → `{ assignedName, assignedFunFact }` or `null` | `NOT_FOUND` |
 | `ownGift(code, participantId)` | (caller) | delivered | → `{ claimed, text }` or `null` | `NOT_FOUND` |
 | `sentGift(code, participantId)` | (caller) | drawn+ | → the text this participant wrote, or `null` | `NOT_FOUND` |
@@ -711,7 +711,7 @@ Server → client:
 { type: 'event', event: { name, game, theme, banner } }  // everyone, when the overview changes it
 
 { type: 'participants_update', state: string, expected: number,
-  participants: { id: string, name: string, funFact: string,
+  participants: { id: string, name: string,
                   isHost: boolean, connected: boolean, claimed: boolean }[] }  // hosts only
 
 { type: 'board', state: string, expected: number,

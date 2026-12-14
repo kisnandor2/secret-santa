@@ -234,7 +234,7 @@ No exclusion-list feature in v1.
 - Host create screen: name, fun fact, and an "I do NOT participate" checkbox
   that hides the name and fun fact fields when ticked.
 - Participant waiting room: pulsing "waiting for host..." over a CSS snow background.
-- Host waiting room: names + fun facts as cards with an entrance animation,
+- Host waiting room: names as cards with an entrance animation (fun facts are only for the person who drew that name),
   connection dot, a remove "×" button per card, a count, and the Draw button.
   The Draw button asks "Draw for N people? No one else can join after this."
 - Reveal: wrapped gift box → tap → flip/unwrap → name + fun fact → confetti.

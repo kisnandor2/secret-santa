@@ -303,8 +303,9 @@ export function createStore({
     return {
       state: s.state,
       expected: s.participants.size - s.gifts.size,
-      participants: [...s.participants.values()].map(({ id, name, funFact, isHost }) => (
-        { id, name, funFact, isHost, claimed: s.claimed.has(id) })),
+      // no fun facts: a fun fact is for the giver who drew that person, never for the host's screen
+      participants: [...s.participants.values()].map(({ id, name, isHost }) => (
+        { id, name, isHost, claimed: s.claimed.has(id) })),
     };
   }
 

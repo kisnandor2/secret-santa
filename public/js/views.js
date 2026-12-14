@@ -364,7 +364,6 @@ function card(p, { canRemove, onRemove, isNew, delivered }) {
         }, '×')
         : null,
     ),
-    p.funFact ? el('p', { class: 'card-fact' }, p.funFact) : null,
   );
 }
 

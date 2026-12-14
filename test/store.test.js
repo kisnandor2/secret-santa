@@ -84,7 +84,7 @@ describe('store', () => {
         state: 'waiting',
         expected: 1,
         participants: [{
-          id: out.participantId, name: 'Host', funFact: 'likes tea', isHost: true, claimed: false,
+          id: out.participantId, name: 'Host', isHost: true, claimed: false,
         }],
       });
       assert.deepEqual(store.authenticate(out.code, out.hostToken), { role: 'host', participantId: out.participantId });
@@ -155,9 +155,7 @@ describe('store', () => {
       assert.deepEqual(Object.keys(out), ['participantId', 'token']);
       assert.deepEqual(events, [{ type: 'participants_changed', code: r.c }]);
       const bob = store.hostView(r.c).participants.find((p) => p.id === out.participantId);
-      assert.deepEqual(bob, {
-        id: out.participantId, name: 'Bob', funFact: 'likes tea', isHost: false, claimed: false,
-      });
+      assert.deepEqual(bob, { id: out.participantId, name: 'Bob', isHost: false, claimed: false });
       assert.notEqual(out.token, r.hostToken);
       assert.deepEqual(store.authenticate(r.c, out.token), { role: 'participant', participantId: out.participantId });
       assert.equal(store.participantName(r.c, out.participantId), 'Bob');
@@ -966,15 +964,15 @@ describe('store', () => {
       assert.equal(bob.claimed, true);
     });
 
-    it('never carries tokens, keys or assignments, and returns copies', () => {
+    it('never carries tokens, keys, assignments or fun facts, and returns copies', () => {
       const store = make();
       const r = room(store, { names: ['Bob', 'Cy'] });
       store.draw(r.c, r.hostToken, DEADLINE);
       const view = store.hostView(r.c);
       const json = JSON.stringify(view);
-      for (const key of ['token', 'nameKey', 'assignedTo']) assert.ok(!json.includes(key), key);
+      for (const key of ['token', 'nameKey', 'assignedTo', 'funFact', 'fact Bob', 'hf']) assert.ok(!json.includes(key), key);
       for (const p of view.participants) {
-        assert.deepEqual(Object.keys(p).sort(), ['claimed', 'funFact', 'id', 'isHost', 'name']);
+        assert.deepEqual(Object.keys(p).sort(), ['claimed', 'id', 'isHost', 'name']);
       }
       view.participants[0].name = 'x';
       const again = store.hostView(r.c);

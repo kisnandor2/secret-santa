@@ -6,7 +6,8 @@ accounts and no email. Sessions are persisted to SQLite so they survive a restar
 - The **host** creates a session and shares the code or link. By default the host
   takes part in the draw too. Tick "I do NOT participate" to only organise.
 - **Participants** join with a name and a fun fact (anyone with the session code
-  can join).
+  can join). A fun fact is only ever shown to whoever draws that person, not even
+  to the host.
 - The host clicks **Draw** and sets a deadline for the gifts. Each giver writes a
   gift for their match: text (1–800 characters), a photo, or both, and can change
   it until the presents are opened. Late gifts are accepted, with a raised eyebrow.
@@ -161,6 +162,12 @@ Only the listed addresses see the **Host** option, and the server refuses to
 create a session from anywhere else. Inside Docker, a browser on the server
 itself does not count as `127.0.0.1`: it arrives through Docker's network, so
 host from an allowed address instead.
+
+**How long data is kept:** sessions have no expiry, live or ended. People can see
+their match and gifts for as long as the session exists and their browser keeps
+its sign-in. A session is gone only when it is deleted from **All sessions**, or
+when the database file is. Someone who clears their browser data or switches
+device can't get back in: there are no accounts and no recovery.
 
 Back up the data folder if you want to keep results for good. Treat the
 backup as secret: it holds every name, gift, token and the full draw.

@@ -750,6 +750,21 @@ describe('ws hub', () => {
     });
   });
 
+  describe('fun facts', () => {
+    it('never reach the host, only the giver who drew that person', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      await drawRoom(room);
+      // setupRoom gives every guest a fun fact like 'fact 1'; the host's own is 'hosts'
+      for (const frame of room.host.ws.messages.filter((m) => m.type !== 'match')) {
+        const json = JSON.stringify(frame);
+        assert.ok(!json.includes('funFact') && !/fact \d/.test(json), `host frame ${frame.type} carries a fun fact`);
+      }
+      const { assignedName, assignedFunFact } = await room.people[0].ws.waitFor('match', () => true);
+      const drawn = room.people.find((p) => p.name === assignedName);
+      assert.equal(assignedFunFact, drawn ? `fact ${drawn.name.slice(1)}` : 'hosts');
+    });
+  });
+
   describe('broadcasts: participants_changed', () => {
     it('updates hosts when participant joins', async () => {
       const room = await setupRoom(srv, { guests: 1 });

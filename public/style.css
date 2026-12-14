@@ -161,7 +161,6 @@ input::placeholder { color: rgba(251, 243, 228, 0.4); }
 @keyframes card-in { from { opacity: 0; transform: translateY(14px) scale(0.97); } to { opacity: 1; transform: none; } }
 .card-head { display: flex; align-items: center; gap: 10px; }
 .card-name { flex: 1; overflow-wrap: anywhere; }
-.card-fact { margin: 6px 0 0 22px; color: var(--muted); overflow-wrap: anywhere; }
 .dot { width: 12px; height: 12px; border-radius: 50%; flex: none; background: #777; }
 .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
 .badge {

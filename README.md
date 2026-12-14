@@ -32,9 +32,9 @@ docker compose logs -f     # follow logs
 docker compose down        # stop
 ```
 
-Sessions are persisted to SQLite in the `santa-data` volume, so they survive a
-restart and `docker compose down`. `docker compose down -v` deletes the volume,
-and with it every session and archived gift.
+Sessions are persisted to SQLite in the data folder (`DATA_DIR`, default
+`./data`), so they survive a restart and `docker compose down`. Deleting that
+folder deletes every session and archived result.
 
 ### Upgrading from an older version
 
@@ -72,10 +72,20 @@ interfaces, on port 81 by default.
      The server pings every 30 s.
    - Use the proxy for HTTPS if the server is reachable from the internet. On a
      trusted internal network, plain HTTP on 81 is fine.
-   - **Hosting does not work behind a proxy.** The app decides who may create a
-     session from the address of the connection, and behind a proxy every
-     connection comes from the proxy. Forwarded-for headers are deliberately not
-     trusted.
+   - **Hosting behind a proxy needs `hosting.trustedProxies`.** The app decides
+     who may create a session from the client's address, and behind a proxy every
+     connection comes from the proxy. Only connections from an address listed in
+     `hosting.trustedProxies` may name the real client in a `CF-Connecting-IP`
+     header; from anyone else that header is ignored, so it can't be spoofed.
+   - **Cloudflare Tunnel** (`cloudflared` on the same host, pointed at
+     `http://127.0.0.1:<port>`): Cloudflare sets `CF-Connecting-IP`, and
+     cloudflared reaches the container from the compose network's gateway, which
+     `docker-compose.yml` pins to `172.30.99.1`. So set
+     `"trustedProxies": ["172.30.99.1"]`, and list the public IPs of the people
+     who may host in `allowedIps`.
+   - **Other proxies** must set the header themselves, e.g. nginx:
+     `proxy_set_header CF-Connecting-IP $remote_addr;`, and list the address the
+     container sees them connect from.
 5. **Test from a different machine**, not from the server itself:
    ```bash
    curl http://<server-ip>:81/healthz     # -> {"ok":true,"sessions":0}
@@ -102,7 +112,8 @@ Publishing options are read from the shell, or from a `.env` file next to
 | Variable | Default | Meaning |
 |---|---|---|
 | `HOST_PORT` | `81` | Published port. `./start.sh <port>` sets it. |
-| `HOST_BIND` | `0.0.0.0` | Host address to publish on. Use `127.0.0.1` behind a local reverse proxy. |
+| `HOST_BIND` | `0.0.0.0` | Host address to publish on. Use `127.0.0.1` behind a local reverse proxy or Cloudflare Tunnel. |
+| `DATA_DIR` | `./data` | Host folder mounted at `/data` in the container: the database and banners. `start.sh` creates it. |
 
 App settings live in `config/santa.json` (see `config/santa.example.json`):
 
@@ -113,10 +124,12 @@ App settings live in `config/santa.json` (see `config/santa.example.json`):
 | `limits.maxSessions` | `20` | Sessions that can exist at once |
 | `limits.maxParticipants` | `50` | Per session, host included |
 | `hosting.allowedIps` | `[]` | IP addresses that may create sessions, on top of `127.0.0.1` and `::1` |
+| `hosting.trustedProxies` | `[]` | Proxies whose `CF-Connecting-IP` header names the real client (see "Behind a reverse proxy") |
 | `storage.dbPath` | `data/sessions.db` | SQLite file for sessions and the archive; its folder is created if missing |
 | `storage.bannerDir` | none | Folder with banner images (png/jpg/webp, at most 1 MB each); without it there are no banners |
 
-The example file uses the container paths `/data/sessions.db` and `/banners`.
+The example file uses the container paths `/data/sessions.db` and `/data/banners`,
+both inside the `DATA_DIR` mount.
 The config file is read at startup only.
 
 Only the listed addresses see the **Host** option, and the server refuses to
@@ -124,7 +137,7 @@ create a session from anywhere else. Inside Docker, a browser on the server
 itself does not count as `127.0.0.1`: it arrives through Docker's network, so
 host from an allowed address instead.
 
-Back up the `santa-data` volume if you want to keep results for good. Treat the
+Back up the data folder if you want to keep results for good. Treat the
 backup as secret: it holds every name, gift, token and the full draw.
 
 The logs never contain names, fun facts, tokens, assignments or gift text.

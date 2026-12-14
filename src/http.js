@@ -1,4 +1,5 @@
 // Express app: routes, security headers, static — see plan-impl.md §9
+import net from 'node:net';
 import path from 'node:path';
 import express from 'express';
 import { AppError, fail } from './errors.js';
@@ -22,14 +23,31 @@ const LOOPBACK = Object.freeze(['127.0.0.1', '::1']);
 // sockets on dual-stack listeners report IPv4 clients as ::ffff:a.b.c.d
 const normalizeAddress = (address) => (address ?? '').replace(/^::ffff:/i, '').toLowerCase();
 
-/** Hosting is open to localhost and the configured addresses only. Checked on every request, never trusts headers. */
+/** Hosting is open to localhost and the configured addresses only. Checked on every request. */
 export function createHostGate(allowedIps) {
   const allowed = new Set([...LOOPBACK, ...allowedIps]);
-  return (address) => allowed.has(normalizeAddress(address));
+  return (address) => address != null && allowed.has(normalizeAddress(address));
+}
+
+/**
+ * The address a request really comes from. Only a connection from a trusted proxy (the
+ * Cloudflare tunnel's connector) may name the client in CF-Connecting-IP; anyone else's
+ * header is ignored, so it can't be spoofed by talking to the port directly. A proxied
+ * request without a valid header resolves to null, which no gate allows.
+ */
+export function createClientAddress(trustedProxies = []) {
+  const trusted = new Set(trustedProxies.map(normalizeAddress));
+  return (req) => {
+    const peer = normalizeAddress(req.socket.remoteAddress);
+    if (!trusted.has(peer)) return peer;
+    const header = req.headers['cf-connecting-ip'];
+    return typeof header === 'string' && net.isIP(header.trim()) !== 0 ? normalizeAddress(header.trim()) : null;
+  };
 }
 
 export function createHttpApp({
   store, publicDir, log, banners, persistence = null, canHostFrom = () => false,
+  clientAddress = (req) => req.socket.remoteAddress,
 }) {
   const app = express();
   app.disable('x-powered-by');
@@ -49,7 +67,7 @@ export function createHttpApp({
   api.use(express.json({ limit: '2kb', strict: true }));
   api.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 
-  api.get('/capabilities', (req, res) => res.json({ canHost: canHostFrom(req.socket.remoteAddress) }));
+  api.get('/capabilities', (req, res) => res.json({ canHost: canHostFrom(clientAddress(req)) }));
 
   api.get('/decorations', (req, res) => res.json({
     themes: THEMES,
@@ -63,7 +81,7 @@ export function createHttpApp({
   });
 
   api.post('/sessions', (req, res) => {
-    if (!canHostFrom(req.socket.remoteAddress)) fail('HOST_NOT_ALLOWED');
+    if (!canHostFrom(clientAddress(req))) fail('HOST_NOT_ALLOWED');
     const parsed = parseCreateBody(req.body);
     if (parsed.event.banner !== null && !banners.resolve(parsed.event.banner)) fail('UNKNOWN_BANNER');
     const out = store.createSession(parsed);

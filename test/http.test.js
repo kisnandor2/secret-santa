@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createHttpApp, createHostGate } from '../src/http.js';
+import { createClientAddress, createHttpApp, createHostGate } from '../src/http.js';
 import { createStore } from '../src/store.js';
 import { silentLog } from '../src/log.js';
 import { startTestServer } from './helpers/server.js';
@@ -304,5 +304,77 @@ describe('createHostGate', () => {
   it('denies undefined address', () => {
     const canHost = createHostGate(['192.168.1.100']);
     assert.equal(canHost(undefined), false);
+  });
+});
+
+describe('createClientAddress', () => {
+  const req = (remoteAddress, headers = {}) => ({ socket: { remoteAddress }, headers });
+
+  it('uses the socket address when no proxy is trusted', () => {
+    const clientAddress = createClientAddress([]);
+    assert.equal(clientAddress(req('198.51.100.9', { 'cf-connecting-ip': '203.0.113.7' })), '198.51.100.9');
+  });
+
+  it('ignores CF-Connecting-IP from an untrusted peer', () => {
+    const clientAddress = createClientAddress(['172.30.99.1']);
+    assert.equal(clientAddress(req('::ffff:198.51.100.9', { 'cf-connecting-ip': '203.0.113.7' })), '198.51.100.9');
+  });
+
+  it('takes CF-Connecting-IP from a trusted proxy', () => {
+    const clientAddress = createClientAddress(['172.30.99.1']);
+    assert.equal(clientAddress(req('::ffff:172.30.99.1', { 'cf-connecting-ip': ' 203.0.113.7 ' })), '203.0.113.7');
+  });
+
+  it('normalizes an IPv6 client from a trusted proxy', () => {
+    const clientAddress = createClientAddress(['172.30.99.1']);
+    assert.equal(clientAddress(req('172.30.99.1', { 'cf-connecting-ip': '2001:DB8::1' })), '2001:db8::1');
+  });
+
+  it('resolves a trusted proxy without a valid header to null, never to the proxy itself', () => {
+    const clientAddress = createClientAddress(['127.0.0.1']);
+    assert.equal(clientAddress(req('127.0.0.1')), null);
+    assert.equal(clientAddress(req('127.0.0.1', { 'cf-connecting-ip': 'not-an-ip' })), null);
+    assert.equal(clientAddress(req('127.0.0.1', { 'cf-connecting-ip': ['203.0.113.7'] })), null);
+  });
+
+  it('a null address can never host, even with loopback allowed', () => {
+    assert.equal(createHostGate([])(null), false);
+  });
+});
+
+describe('host gate behind a trusted proxy (real app)', () => {
+  let srv;
+  // the test client connects from 127.0.0.1, so it plays the part of the tunnel connector
+  before(async () => { srv = await startTestServer({ ALLOWED_HOST_IPS: ['203.0.113.7'], TRUSTED_PROXY_IPS: ['127.0.0.1'] }); });
+  after(() => srv.close());
+
+  const canHost = async (headers) => (await (await fetch(srv.base + '/api/capabilities', { headers })).json()).canHost;
+
+  it('lets an allowed client host through the proxy', async () => {
+    assert.equal(await canHost({ 'cf-connecting-ip': '203.0.113.7' }), true);
+  });
+
+  it('refuses other clients through the proxy, although the proxy itself is loopback', async () => {
+    assert.equal(await canHost({ 'cf-connecting-ip': '198.51.100.9' }), false);
+    assert.equal(await canHost({}), false);
+  });
+
+  it('refuses to create a session for a client that is not allowed', async () => {
+    const res = await fetch(srv.base + '/api/sessions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.9' },
+      body: JSON.stringify(createBody()),
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error, 'HOST_NOT_ALLOWED');
+  });
+
+  it('creates a session for an allowed client', async () => {
+    const res = await fetch(srv.base + '/api/sessions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.7' },
+      body: JSON.stringify(createBody()),
+    });
+    assert.equal(res.status, 201);
   });
 });

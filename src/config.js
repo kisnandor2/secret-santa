@@ -12,6 +12,7 @@ const DEFAULTS = Object.freeze({
   MAX_SESSIONS: 20,
   MAX_PARTICIPANTS: 50,
   ALLOWED_HOST_IPS: Object.freeze([]),
+  TRUSTED_PROXY_IPS: Object.freeze([]),
   DB_PATH: 'data/sessions.db',
   BANNER_DIR: null,
   // internal timings, not configurable through the file
@@ -61,6 +62,8 @@ const SCHEMA = {
   },
   hosting: {
     allowedIps: ['ALLOWED_HOST_IPS', ipList],
+    // connections from these may name the real client in CF-Connecting-IP (the Cloudflare tunnel)
+    trustedProxies: ['TRUSTED_PROXY_IPS', ipList],
   },
   storage: {
     dbPath: ['DB_PATH', text],

@@ -6,7 +6,7 @@ import { createLogger } from './log.js';
 import { createStore } from './store.js';
 import { createPersistence } from './persist.js';
 import { createBannerCatalog } from './banners.js';
-import { createHostGate, createHttpApp } from './http.js';
+import { createClientAddress, createHostGate, createHttpApp } from './http.js';
 import { createHub } from './hub.js';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
@@ -34,6 +34,7 @@ export function createApp(overrides = {}) {
 
   const server = http.createServer(createHttpApp({
     store, publicDir, log, banners, persistence, canHostFrom: createHostGate(config.ALLOWED_HOST_IPS),
+    clientAddress: createClientAddress(config.TRUSTED_PROXY_IPS),
   }));
   const hub = createHub({ store, heartbeatMs: config.HEARTBEAT_MS, authTimeoutMs: config.AUTH_TIMEOUT_MS, log });
 

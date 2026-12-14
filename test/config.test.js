@@ -56,6 +56,19 @@ describe('parseConfig', () => {
     assert.deepEqual(cfg.ALLOWED_HOST_IPS, ['127.0.0.1', '::1']);
   });
 
+  it('maps hosting.trustedProxies to TRUSTED_PROXY_IPS', () => {
+    const cfg = parseConfig({ hosting: { trustedProxies: ['172.30.99.1'] } });
+    assert.deepEqual(cfg.TRUSTED_PROXY_IPS, ['172.30.99.1']);
+  });
+
+  it('defaults TRUSTED_PROXY_IPS to none', () => {
+    assert.deepEqual(parseConfig({}).TRUSTED_PROXY_IPS, []);
+  });
+
+  it('rejects a hosting.trustedProxies entry that is not an IP', () => {
+    assert.throws(() => parseConfig({ hosting: { trustedProxies: ['localhost'] } }), /hosting.trustedProxies/);
+  });
+
   it('maps storage.dbPath to DB_PATH', () => {
     const cfg = parseConfig({ storage: { dbPath: '/data/db.sqlite' } });
     assert.equal(cfg.DB_PATH, '/data/db.sqlite');

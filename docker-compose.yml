@@ -7,16 +7,24 @@ services:
     ports: ["${HOST_BIND:-0.0.0.0}:${HOST_PORT:-81}:3000"]
     restart: unless-stopped
     init: true                  # proper PID 1 signal forwarding / zombie reaping
-    read_only: true             # app only writes to the /data volume below
+    read_only: true             # app only writes to the /data mount below
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
       CONFIG_FILE: "/config/santa.json"
     volumes:
-      - santa-data:/data
-      # every app setting, SMTP credentials included, lives in this file (see config/santa.example.json)
+      # every app setting lives in this file (see config/santa.example.json)
       - ./config/santa.json:/config/santa.json:ro
-      - ./banners:/banners:ro
+      # host folder for the session database and banners (DATA_DIR, default ./data);
+      # it must be writable by uid 1000, the container's "node" user. start.sh creates it.
+      - ${DATA_DIR:-./data}:/data
 
-volumes:
-  santa-data:
+# A fixed subnet keeps the gateway at 172.30.99.1. Connections from the host (the Cloudflare
+# tunnel's cloudflared) reach the app from that address, so config/santa.json lists it under
+# hosting.trustedProxies.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
+          gateway: 172.30.99.1

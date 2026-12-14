@@ -13,5 +13,9 @@ if [[ ! -f config/santa.json ]]; then
   exit 1
 fi
 
+# create the data folder as this user (Docker would create it as root, which the app can't write)
+DATA_DIR="$( [[ -f .env ]] && sed -n 's/^DATA_DIR=//p' .env | tail -1 )"
+mkdir -p "${DATA_DIR:-./data}/banners"
+
 HOST_PORT="$PORT" docker compose up -d --build
 echo "Secret Santa is running on http://localhost:${PORT}/"

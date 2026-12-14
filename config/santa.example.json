@@ -8,10 +8,13 @@
     "maxParticipants": 50
   },
   "hosting": {
-    "allowedIps": ["203.0.113.7"]
+    "allowedIps": [
+      "203.0.113.7"
+    ],
+    "trustedProxies": []
   },
   "storage": {
     "dbPath": "/data/sessions.db",
-    "bannerDir": "/banners"
+    "bannerDir": "/data/banners"
   }
 }

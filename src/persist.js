@@ -190,17 +190,22 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     }
   }
 
-  // One token -> one gift, never a list. Finds the archived session (there may be several over time, since codes
-  // get reused) whose participants include this token, then the gift written for them by their giver.
+  // One token -> one result, never a list. Finds the archived session (there may be several over time, since codes
+  // get reused) whose participants include this token, then that person's match and the gift their giver wrote
+  // them (text: null when none was written).
   function getArchivedResult(code, token) {
     if (typeof token !== 'string') return null;
     for (const session of selectArchiveSessionsByCode.all(code)) {
       const participants = selectArchiveParticipants.all(session.archive_id);
       const me = participants.find((p) => tokenEquals(token, p.token));
       if (!me) continue;
+      // your own match is the result; nothing to show if the draw never happened
+      const match = participants.find((p) => p.id === me.assigned_to);
+      if (!match) return null;
+      // and the gift your Santa wrote you, if the gift stages got that far
       const giver = participants.find((p) => p.assigned_to === me.id);
       const gift = giver ? selectArchiveGift.get(session.archive_id, giver.id) : undefined;
-      if (gift) return { text: gift.text };
+      return { assignedName: match.name, assignedFunFact: match.fun_fact, text: gift?.text ?? null };
     }
     return null;
   }

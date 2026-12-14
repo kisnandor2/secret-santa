@@ -349,7 +349,7 @@ describe('persist', () => {
     persistence.close();
   });
 
-  it('getArchivedResult returns gift text for valid code and token', () => {
+  it('getArchivedResult returns the match and gift text for valid code and token', () => {
     const dbPath = ':memory:';
     const log = fakeLog();
     const store = makeStore();
@@ -373,12 +373,43 @@ describe('persist', () => {
     const hostResult = persistence.getArchivedResult(code, hostParticipant.token);
     assert.ok(hostResult);
     assert.ok(hostResult.text.startsWith('Gift text for'));
+    const hostMatch = snap.participants.find((p) => p.id === hostParticipant.assignedTo);
+    assert.equal(hostResult.assignedName, hostMatch.name);
+    assert.equal(hostResult.assignedFunFact, hostMatch.funFact);
 
     const bobResult = persistence.getArchivedResult(code, bobParticipant.token);
     assert.ok(bobResult);
     assert.ok(bobResult.text.startsWith('Gift text for'));
 
     assert.notEqual(hostResult.text, bobResult.text);
+    persistence.close();
+  });
+
+  it('getArchivedResult returns the match when the session closed before any gift was written', () => {
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath: ':memory:', store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    const { participantId: bobId } = store.join(code, person('Bob', 'bf'));
+    store.join(code, person('Cy', 'cf'));
+    store.draw(code, hostToken);
+    const snap = store.exportSession(code);
+    const bob = snap.participants.find((p) => p.id === bobId);
+    const bobMatch = snap.participants.find((p) => p.id === bob.assignedTo);
+    store.close(code, hostToken);
+
+    assert.deepEqual(persistence.getArchivedResult(code, bob.token),
+      { assignedName: bobMatch.name, assignedFunFact: bobMatch.funFact, text: null });
+    persistence.close();
+  });
+
+  it('getArchivedResult returns null when the session closed before the draw', () => {
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath: ':memory:', store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    const { token } = store.join(code, person('Bob', 'bf'));
+    store.close(code, hostToken);
+
+    assert.equal(persistence.getArchivedResult(code, token), null);
     persistence.close();
   });
 
@@ -452,7 +483,7 @@ describe('persist', () => {
     persistence.close();
   });
 
-  it('getArchivedResult returns null when participant has no giver', (t) => {
+  it('getArchivedResult returns the match with null text when participant has no giver', (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
     const dbPath = path.join(dir, 'test.db');
 
@@ -482,11 +513,13 @@ describe('persist', () => {
 
     const persistence2 = createPersistence({ dbPath, store, log, now: () => 3000 });
     const hostParticipant = snap.participants.find((p) => p.id === participantId);
-    assert.equal(persistence2.getArchivedResult(code, hostParticipant.token), null);
+    const result = persistence2.getArchivedResult(code, hostParticipant.token);
+    assert.equal(result.text, null);
+    assert.equal(result.assignedName, snap.participants.find((p) => p.id === hostParticipant.assignedTo).name);
     persistence2.close();
   });
 
-  it('getArchivedResult returns null when giver has no gift', () => {
+  it('getArchivedResult returns the match with null text when giver has no gift', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
     const dbPath = path.join(dir, 'test.db');
 
@@ -518,7 +551,9 @@ describe('persist', () => {
 
       const persistence2 = createPersistence({ dbPath, store, log, now: () => 3000 });
       const hostParticipant = snap.participants.find((p) => p.id === participantId);
-      assert.equal(persistence2.getArchivedResult(code, hostParticipant.token), null);
+      const result = persistence2.getArchivedResult(code, hostParticipant.token);
+      assert.equal(result.text, null);
+      assert.equal(result.assignedName, snap.participants.find((p) => p.id === hostParticipant.assignedTo).name);
       persistence2.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

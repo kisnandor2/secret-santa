@@ -41,3 +41,17 @@ export async function getArchivedResult(code, token) {
     return null;
   }
 }
+
+// Whether this visitor may create a session (the server decides by IP). Never
+// throws: if the check itself fails, resolves true and lets the server's own
+// check on create be the judge, so a hiccup can't hide hosting from a real host.
+export async function getCapabilities() {
+  try {
+    const res = await fetch('/api/capabilities');
+    if (!res.ok) return { canHost: true };
+    const data = await res.json();
+    return { canHost: data?.canHost !== false };
+  } catch {
+    return { canHost: true };
+  }
+}

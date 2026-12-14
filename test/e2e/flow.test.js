@@ -371,3 +371,31 @@ test('closed session: a brand new visitor with no identity gets a plain "session
 
   await assertClean([host, ...people, stranger]);
 });
+
+test('"I am the HOST" is offered only to visitors allowed to host (behind Cloudflare)', { timeout: 30000 }, async () => {
+  // The browser connects from 127.0.0.1, which plays the Cloudflare tunnel; the header names the visitor.
+  const gated = await startTestServer({ ALLOWED_HOST_IPS: ['203.0.113.7'], TRUSTED_PROXY_IPS: ['127.0.0.1'] });
+  try {
+    const visit = async (ip) => {
+      const context = await browser.newContext({ extraHTTPHeaders: { 'cf-connecting-ip': ip } });
+      contexts.push(context);
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      const capabilities = page.waitForResponse((r) => r.url().endsWith('/api/capabilities'));
+      await page.goto(gated.base + '/');
+      await capabilities;
+      await page.getByRole('button', { name: 'I am a PARTICIPANT' }).waitFor();
+      return page;
+    };
+
+    const host = await visit('203.0.113.7');
+    await host.getByRole('button', { name: 'I am the HOST' }).waitFor();
+
+    const guest = await visit('198.51.100.9');
+    assert.equal(await guest.getByRole('button', { name: 'I am the HOST' }).count(), 0);
+    await guest.getByRole('button', { name: 'I am a PARTICIPANT' }).click();
+    await guest.locator('.view-join').waitFor();
+  } finally {
+    await gated.close();
+  }
+});

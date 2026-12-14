@@ -41,7 +41,8 @@ function logo(sub) {
   );
 }
 
-export function renderLanding({ remembered, onHost, onParticipant, onContinue, onFresh }) {
+// canHost: true shows "I am the HOST"; false or null (not known yet) leaves only joining.
+export function renderLanding({ remembered, canHost, onHost, onParticipant, onContinue, onFresh }) {
   return el('section', { class: 'view view-landing' },
     logo('Draw names, keep it secret, share the joy.'),
     remembered
@@ -53,8 +54,8 @@ export function renderLanding({ remembered, onHost, onParticipant, onContinue, o
         ))
       : null,
     el('div', { class: 'stack' },
-      el('button', { type: 'button', class: 'btn primary big', onclick: onHost }, 'I am the HOST'),
-      el('button', { type: 'button', class: 'btn secondary big', onclick: onParticipant }, 'I am a PARTICIPANT'),
+      canHost ? el('button', { type: 'button', class: 'btn primary big', onclick: onHost }, 'I am the HOST') : null,
+      el('button', { type: 'button', class: `btn ${canHost ? 'secondary' : 'primary'} big`, onclick: onParticipant }, 'I am a PARTICIPANT'),
     ),
   );
 }

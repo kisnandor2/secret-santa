@@ -17,6 +17,7 @@ const MESSAGES = {
 
 const s = {
   screen: 'landing',       // landing | hostCreate | join (only while there is no identity)
+  canHost: null,           // from /api/capabilities: null until known, then true/false
   joinCode: '',
   id: null,                // { code, token, role, name } once created/joined/resumed
   conn: null,              // socket handle
@@ -139,12 +140,12 @@ function onMessage(msg) {
       s.serverState = msg.state;
       if (msg.state === 'drawn') s.drawPending = false;
       break;
-    case 'draw_complete':
-      s.serverState = 'drawn';
-      s.drawComplete = true;
-      s.drawPending = false;
+    case 'board':
+      // Everyone gets the board; its state says whether the draw has happened yet.
+      s.serverState = msg.state;
+      if (msg.state !== 'waiting') { s.drawComplete = true; s.drawPending = false; }
       break;
-    case 'draw_result':
+    case 'match':
       // Host: stored only; shown after "Reveal my match". Participant: closed box appears.
       s.result = { assignedName: msg.assignedName, assignedFunFact: msg.assignedFunFact };
       s.serverState = 'drawn';
@@ -311,7 +312,7 @@ function currentView() {
     return views.renderWaiting({ name: s.name, code: s.code });
   }
 
-  if (s.screen === 'hostCreate') {
+  if (s.screen === 'hostCreate' && s.canHost) {
     return views.renderHostCreate({ onCreate, onBack: backToStart });
   }
   if (s.screen === 'join') {
@@ -319,6 +320,7 @@ function currentView() {
   }
   return views.renderLanding({
     remembered: identity.loadRemembered(),
+    canHost: s.canHost,
     onHost: () => { s.screen = 'hostCreate'; render(); },
     onParticipant: () => { s.screen = 'join'; render(); },
     onContinue: async () => {
@@ -348,6 +350,14 @@ function render() {
 
 // ---- bootstrap (§8.3) ------------------------------------------------------
 (function boot() {
+  // Ask once whether this visitor may host; the landing page waits for the answer
+  // before offering "I am the HOST", so it never flashes up for everyone else.
+  api.getCapabilities().then(({ canHost }) => {
+    s.canHost = canHost;
+    // only the landing screen depends on it; re-rendering a form would wipe what was typed
+    if (!s.id && !s.ended && s.screen === 'landing') render();
+  });
+
   let urlCode = '';
   try { urlCode = (new URLSearchParams(location.search).get('s') || '').trim().slice(0, 14); } catch { /* ignore */ }
 

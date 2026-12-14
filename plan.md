@@ -158,7 +158,7 @@ HTTP:
 |---|---|---|---|
 | `POST /api/sessions` | `{ participate?: boolean, name?, funFact?, eventName?, theme?, banner? }` | `201 { code, hostToken, participantId: id \| null }` | `400` invalid input, `403` host not allowed, `503` session limit |
 | `POST /api/sessions/:code/join` | `{ name, funFact }` | `201 { code, participantId, token }` | `400` invalid input, `404` no session, `409` name taken / already drawn / full |
-| `GET /api/sessions/:code/result?token=...` | – | `200 { text }` or `404 NOT_FOUND` | Looks up archived gift for a closed session |
+| `GET /api/sessions/:code/result?token=...` | – | `200 { assignedName, assignedFunFact, text }` or `404 NOT_FOUND` | Looks up your match in a closed session, with the gift text your Santa wrote (`null` if none) |
 | `GET /api/capabilities` | – | `200 { canHost: boolean }` | Whether this IP may create sessions |
 | `GET /api/decorations` | – | `200 { themes, banners }` | Available themes and banner names |
 | `GET /api/banners/:name` | – | `200` (image) or `404` | A banner image |

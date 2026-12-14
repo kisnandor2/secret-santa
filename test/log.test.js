@@ -47,7 +47,7 @@ describe('log', () => {
     const secret = 'SECRET-VALUE';
     log.info('x', {
       token: secret, hostToken: secret, name: secret, funFact: secret, assignedTo: secret,
-      assignedName: secret, assignedFunFact: secret, body: secret, code: 'OK-123',
+      assignedName: secret, assignedFunFact: secret, body: secret, email: secret, emailKey: secret, code: 'OK-123',
     });
     assert.ok(!lines[0].includes(secret));
     const o = JSON.parse(lines[0]);

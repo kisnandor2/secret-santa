@@ -11,10 +11,12 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      SESSION_TTL_MIN: "20160"   # 14 days: lasts past Christmas
-      DB_PATH: "/data/sessions.db"
+      CONFIG_FILE: "/config/santa.json"
     volumes:
       - santa-data:/data
+      # every app setting, SMTP credentials included, lives in this file (see config/santa.example.json)
+      - ./config/santa.json:/config/santa.json:ro
+      - ./banners:/banners:ro
 
 volumes:
   santa-data:

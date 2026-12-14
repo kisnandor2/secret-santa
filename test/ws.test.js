@@ -5,11 +5,12 @@ import { startTestServer } from './helpers/server.js';
 import { fakeTimers } from './helpers/fakeTimers.js';
 import { createStore } from '../src/store.js';
 import {
-  openSocket, closeAllClients, createSession, join, setupRoom,
+  openSocket, closeAllClients, createSession, inviteGuest, setupRoom,
 } from './helpers/wsClient.js';
+import { DAY_MS, eventSettings, hostInput } from './helpers/fixtures.js';
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const FORBIDDEN_KEYS = new Set(['token', 'hostToken', 'assignedTo']);
+const FORBIDDEN_KEYS = new Set(['token', 'hostToken', 'assignedTo', 'nameKey', 'emailKey']);
 
 function keysOf(value, out = []) {
   if (Array.isArray(value)) value.forEach((v) => keysOf(v, out));
@@ -27,6 +28,8 @@ function assertPrivacy(room, store) {
   for (const who of [room.host, ...room.people]) {
     for (const frame of who.ws.messages) {
       for (const key of keysOf(frame)) assert.ok(!FORBIDDEN_KEYS.has(key), `frame leaked key ${key}`);
+      // email addresses only ever reach the host's guest list
+      if (who !== room.host) assert.ok(!keysOf(frame).includes('email'), 'a guest frame contains an email');
       const raw = JSON.stringify(frame);
       for (const s of secrets) assert.ok(!raw.includes(s), 'frame contains a token value');
     }
@@ -94,7 +97,7 @@ describe('ws', () => {
     });
 
     it('closes 4001 on a bad token', async () => {
-      const { body } = await createSession(srv.base, { name: 'Host' });
+      const { body } = await createSession(srv.base);
       const c = await openSocket(srv.wsUrl, { auth: { code: body.code, token: 'nope' } });
       assert.equal((await c.closed).code, 4001);
       assert.equal(c.messages.length, 0);
@@ -126,7 +129,7 @@ describe('ws', () => {
     });
 
     it('accepts a normalized (lowercase) code', async () => {
-      const { body } = await createSession(srv.base, { name: 'Host' });
+      const { body } = await createSession(srv.base);
       const c = await openSocket(srv.wsUrl, { auth: { code: body.code.toLowerCase(), token: body.hostToken } });
       const w = await c.next('welcome');
       assert.equal(w.code, body.code);
@@ -136,20 +139,20 @@ describe('ws', () => {
   });
 
   it('presence: host sees connected true, then false', async () => {
-    const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 0 });
-    const res = await join(srv.base, room.code, { name: 'Ann' });
-    await waitConnected(room.host.ws, res.body.participantId, false);
-    const ann = await openSocket(srv.wsUrl, { auth: { code: room.code, token: res.body.token } });
+    const room = await setupRoom(srv, { guests: 0 });
+    const guest = inviteGuest(store(), room.code, room.host.token, 'Ann');
+    await waitConnected(room.host.ws, guest.pid, false);
+    const ann = await openSocket(srv.wsUrl, { auth: { code: room.code, token: guest.token } });
     await ann.next('welcome');
-    await waitConnected(room.host.ws, res.body.participantId, true);
+    await waitConnected(room.host.ws, guest.pid, true);
     await ann.close();
-    await waitConnected(room.host.ws, res.body.participantId, false);
+    await waitConnected(room.host.ws, guest.pid, false);
     const hostEntry = latestUpdate(room.host.ws).participants.find((p) => p.isHost);
     assert.equal(hostEntry.connected, true);
   });
 
   it('authz: participant gets FORBIDDEN for host actions', async () => {
-    const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 3 });
+    const room = await setupRoom(srv, { guests: 3 });
     const p = room.people[0];
     p.ws.send({ type: 'start_draw' });
     p.ws.send({ type: 'remove_participant', id: room.people[1].pid });
@@ -163,7 +166,7 @@ describe('ws', () => {
 
   describe('draw', () => {
     it('happy path, host participating', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 4 });
+      const room = await setupRoom(srv, { guests: 4 });
       const map = await drawAndCollect(room);
       assert.equal(map.size, 5);
       assertSingleCycle(map);
@@ -173,12 +176,12 @@ describe('ws', () => {
       for (const p of room.people) assert.equal(p.ws.all('draw_complete').length, 0);
       assert.deepEqual(room.host.ws.messages.slice(-3).map((m) => m.type),
         ['draw_result', 'draw_complete', 'participants_update']);
-      assert.equal(latestUpdate(room.host.ws).state, 'drawn');
+      assert.equal(latestUpdate(room.host.ws).state, 'submitting');
       assertPrivacy(room, store());
     });
 
     it('happy path, host opted out', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { hostParticipates: false, joiners: 5 });
+      const room = await setupRoom(srv, { hostParticipates: false, guests: 5 });
       const map = await drawAndCollect(room);
       assert.equal(map.size, 5);
       assertSingleCycle(map);
@@ -189,7 +192,7 @@ describe('ws', () => {
     });
 
     it('privacy sweep over a full lifecycle with reconnects', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 3 });
+      const room = await setupRoom(srv, { guests: 3 });
       const extra = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.people[0].token } });
       await extra.next('welcome');
       await drawAndCollect(room);
@@ -207,7 +210,7 @@ describe('ws', () => {
     });
 
     it('race: concurrent start_draw draws exactly once', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 4 });
+      const room = await setupRoom(srv, { guests: 4 });
       const host2 = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.host.token } });
       await host2.next('welcome');
       room.host.ws.send({ type: 'start_draw' });
@@ -229,7 +232,7 @@ describe('ws', () => {
     });
 
     it('draw with too few participants gives TOO_FEW', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 1 });
+      const room = await setupRoom(srv, { guests: 1 });
       room.host.ws.send({ type: 'start_draw' });
       assert.equal((await room.host.ws.next('error')).error, 'TOO_FEW');
     });
@@ -237,30 +240,30 @@ describe('ws', () => {
 
   describe('reconnect', () => {
     it('after the draw, a returning participant gets the same result', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 3 });
+      const room = await setupRoom(srv, { guests: 3 });
       await drawAndCollect(room);
       const p = room.people[1];
       const first = p.ws.all('draw_result')[0];
       await p.ws.close();
       const again = await openSocket(srv.wsUrl, { auth: { code: room.code, token: p.token } });
-      assert.equal((await again.next('welcome')).state, 'drawn');
+      assert.equal((await again.next('welcome')).state, 'submitting');
       assert.deepEqual(await again.next('draw_result'), first);
       assert.deepEqual(again.messages.map((m) => m.type), ['welcome', 'draw_result']);
     });
 
     it('offline at draw time, the result arrives on first connect', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 1 });
-      const late = await join(srv.base, room.code, { name: 'Late' });
+      const room = await setupRoom(srv, { guests: 1 });
+      const late = inviteGuest(store(), room.code, room.host.token, 'Late');
       room.host.ws.send({ type: 'start_draw' });
       await room.host.ws.next('draw_complete');
-      const c = await openSocket(srv.wsUrl, { auth: { code: room.code, token: late.body.token } });
-      assert.equal((await c.next('welcome')).state, 'drawn');
+      const c = await openSocket(srv.wsUrl, { auth: { code: room.code, token: late.token } });
+      assert.equal((await c.next('welcome')).state, 'submitting');
       const r = await c.next('draw_result');
-      assert.deepEqual(r, { type: 'draw_result', ...store().resultFor(room.code, late.body.participantId) });
+      assert.deepEqual(r, { type: 'draw_result', ...store().resultFor(room.code, late.pid) });
     });
 
     it('host reconnect before the draw', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 2 });
+      const room = await setupRoom(srv, { guests: 2 });
       await room.host.ws.close();
       const h = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.host.token } });
       const w = await h.next('welcome');
@@ -275,13 +278,13 @@ describe('ws', () => {
     });
 
     it('host reconnect after the draw', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 2 });
+      const room = await setupRoom(srv, { guests: 2 });
       await drawAndCollect(room);
       const first = room.host.ws.all('draw_result')[0];
       await room.host.ws.close();
       const h = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.host.token } });
-      assert.equal((await h.next('welcome')).state, 'drawn');
-      assert.equal((await h.next('participants_update')).state, 'drawn');
+      assert.equal((await h.next('welcome')).state, 'submitting');
+      assert.equal((await h.next('participants_update')).state, 'submitting');
       await h.next('draw_complete');
       assert.deepEqual(await h.next('draw_result'), first);
       assert.deepEqual(h.messages.slice(0, 4).map((m) => m.type),
@@ -289,7 +292,7 @@ describe('ws', () => {
     });
 
     it('opted-out host reconnecting after the draw gets no result', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { hostParticipates: false, joiners: 3 });
+      const room = await setupRoom(srv, { hostParticipates: false, guests: 3 });
       await drawAndCollect(room);
       const h = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.host.token } });
       await h.next('draw_complete');
@@ -299,7 +302,7 @@ describe('ws', () => {
   });
 
   it('two tabs: one entry, connected until both close, both get the result', async () => {
-    const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 3 });
+    const room = await setupRoom(srv, { guests: 3 });
     const p = room.people[0];
     const tab2 = await openSocket(srv.wsUrl, { auth: { code: room.code, token: p.token } });
     await tab2.next('welcome');
@@ -327,7 +330,7 @@ describe('ws', () => {
   });
 
   it('remove: sockets get removed then 4011, list shrinks, token rejected', async () => {
-    const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 3 });
+    const room = await setupRoom(srv, { guests: 3 });
     const victim = room.people[1];
     const tab2 = await openSocket(srv.wsUrl, { auth: { code: room.code, token: victim.token } });
     await tab2.next('welcome');
@@ -347,7 +350,7 @@ describe('ws', () => {
   });
 
   it('remove: errors for host, unknown id and bad payload leave the socket open', async () => {
-    const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 2 });
+    const room = await setupRoom(srv, { guests: 2 });
     const h = room.host.ws;
     h.send({ type: 'remove_participant', id: room.host.pid });
     h.send({ type: 'remove_participant', id: 'nobody' });
@@ -357,31 +360,30 @@ describe('ws', () => {
     assert.equal(h.ws.readyState, WebSocket.OPEN);
   });
 
-  it('close: everyone gets session_closed then 4010, later join is 404', async () => {
-    const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 3 });
+  it('close: everyone gets session_closed then 4010, the session is gone', async () => {
+    const room = await setupRoom(srv, { guests: 3 });
     room.host.ws.send({ type: 'close_session' });
     for (const m of [room.host, ...room.people]) {
       assert.deepEqual(await m.ws.next('session_closed'), { type: 'session_closed', reason: 'host' });
       assert.equal((await m.ws.closed).code, 4010);
     }
-    const res = await join(srv.base, room.code, { name: 'Zed' });
-    assert.equal(res.status, 404);
+    assert.throws(() => inviteGuest(store(), room.code, room.host.token, 'Zed'), { code: 'NOT_FOUND' });
     const c = await openSocket(srv.wsUrl, { auth: { code: room.code, token: room.host.token } });
     assert.equal((await c.closed).code, 4004);
   });
 
   it('heartbeat: a socket that never pongs is terminated and shows offline', async () => {
-    const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 1 });
-    const res = await join(srv.base, room.code, { name: 'Mute' });
+    const room = await setupRoom(srv, { guests: 1 });
+    const guest = inviteGuest(store(), room.code, room.host.token, 'Mute');
     const mute = await openSocket(srv.wsUrl, {
-      auth: { code: room.code, token: res.body.token }, autoPong: false,
+      auth: { code: room.code, token: guest.token }, autoPong: false,
     });
     await mute.next('welcome');
-    await waitConnected(room.host.ws, res.body.participantId, true);
+    await waitConnected(room.host.ws, guest.pid, true);
     const started = Date.now();
     await Promise.race([mute.closed, wait(1500).then(() => { throw new Error('not terminated'); })]);
     assert.ok(Date.now() - started < 1200);
-    await waitConnected(room.host.ws, res.body.participantId, false);
+    await waitConnected(room.host.ws, guest.pid, false);
     // the well-behaved sockets survive several intervals
     await wait(450);
     assert.equal(room.host.ws.ws.readyState, WebSocket.OPEN);
@@ -390,7 +392,7 @@ describe('ws', () => {
 
   describe('bad frames', () => {
     it('invalid JSON, unknown types and non-objects give INVALID_INPUT and stay open', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 2 });
+      const room = await setupRoom(srv, { guests: 2 });
       const p = room.people[0].ws;
       p.send('{not json');
       p.send({ type: 'dance' });
@@ -408,26 +410,32 @@ describe('ws', () => {
     });
 
     it('an oversized frame closes the socket', async () => {
-      const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 1 });
+      const room = await setupRoom(srv, { guests: 1 });
       room.people[0].ws.send(JSON.stringify({ type: 'x', pad: 'a'.repeat(5000) }));
       assert.equal((await room.people[0].ws.closed).code, 1009);
     });
   });
 
-  it('TTL over the wire: every socket gets session_closed ttl then 4010', async () => {
+  it('end date over the wire: every socket gets session_closed ttl then 4010', async () => {
     const timers = fakeTimers();
-    const ttlMs = 60_000;
-    const ttlStore = createStore({ ttlMs, timers, now: timers.now });
+    const ttlStore = createStore({ timers, now: timers.now });
     const local = await startTestServer({ store: ttlStore });
     try {
-      const room = await setupRoom(local.base, local.wsUrl, { joiners: 2 });
-      timers.advance(ttlMs - 1);
+      // created straight in the store, so the end date is on the fake clock
+      const { code, hostToken } = ttlStore.createSession(hostInput({ event: eventSettings({ days: 1 }) }));
+      const sockets = [];
+      for (const token of [hostToken, ...['P1', 'P2'].map((n) => inviteGuest(ttlStore, code, hostToken, n).token)]) {
+        const ws = await openSocket(local.wsUrl, { auth: { code, token } });
+        await ws.next('welcome');
+        sockets.push(ws);
+      }
+      timers.advance(DAY_MS - 1);
       await wait(50);
-      for (const m of [room.host, ...room.people]) assert.equal(m.ws.all('session_closed').length, 0);
+      for (const ws of sockets) assert.equal(ws.all('session_closed').length, 0);
       timers.advance(1);
-      for (const m of [room.host, ...room.people]) {
-        assert.deepEqual(await m.ws.next('session_closed'), { type: 'session_closed', reason: 'ttl' });
-        assert.equal((await m.ws.closed).code, 4010);
+      for (const ws of sockets) {
+        assert.deepEqual(await ws.next('session_closed'), { type: 'session_closed', reason: 'ttl' });
+        assert.equal((await ws.closed).code, 4010);
       }
       assert.equal(local.app.hub.stats().sessions, 0);
     } finally {
@@ -440,7 +448,7 @@ describe('ws', () => {
     for (let i = 0; i < 100 && srv.app.hub.stats().sockets > 0; i++) await wait(10);
     const before = srv.app.hub.stats();
     assert.equal(before.sockets, 0);
-    const room = await setupRoom(srv.base, srv.wsUrl, { joiners: 2 });
+    const room = await setupRoom(srv, { guests: 2 });
     const now = srv.app.hub.stats();
     assert.equal(now.sockets, before.sockets + 3);
     assert.equal(now.sessions, before.sessions + 1);

@@ -1,27 +1,28 @@
 // createApp(): wires store + http + hub onto one http.Server — see plan-impl.md §10
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { loadConfig } from './config.js';
+import { defaultConfig } from './config.js';
 import { createLogger } from './log.js';
 import { createStore } from './store.js';
 import { createPersistence } from './persist.js';
+import { createBannerCatalog } from './banners.js';
 import { createHttpApp } from './http.js';
 import { createHub } from './hub.js';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 
-// overrides: any config key (PORT, SESSION_TTL_MIN, DB_PATH, ...) plus optional
-// `log`, `store` and `persistence` instances
+// overrides: any config key (PORT, MAX_EVENT_DAYS, DB_PATH, ...) on top of
+// defaultConfig(), plus optional `log`, `store` and `persistence` instances
 export function createApp(overrides = {}) {
   const { log: logOverride, store: storeOverride, persistence: persistenceOverride, ...configOverrides } = overrides;
-  const config = { ...loadConfig(), ...configOverrides };
+  const config = { ...defaultConfig(), ...configOverrides };
   const log = logOverride ?? createLogger(config.LOG_LEVEL);
   const store = storeOverride ?? createStore({
-    ttlMs: config.SESSION_TTL_MIN * 60_000,
     maxSessions: config.MAX_SESSIONS,
     maxParticipants: config.MAX_PARTICIPANTS,
     onListenerError: (err) => log.error('store_listener_error', { err }),
   });
+  const banners = createBannerCatalog({ dir: config.BANNER_DIR });
 
   const persistence = persistenceOverride !== undefined ? persistenceOverride
     : config.DB_PATH ? createPersistence({ dbPath: config.DB_PATH, store, log })
@@ -33,7 +34,9 @@ export function createApp(overrides = {}) {
     log.info('sessions_restored', { restored: restored.length, expired: expired.length });
   }
 
-  const server = http.createServer(createHttpApp({ store, publicDir, log, persistence }));
+  const server = http.createServer(createHttpApp({
+    store, publicDir, log, persistence, banners, maxEventDays: config.MAX_EVENT_DAYS,
+  }));
   const hub = createHub({ store, heartbeatMs: config.HEARTBEAT_MS, authTimeoutMs: config.AUTH_TIMEOUT_MS, log });
 
   // Must never throw: an exception here is uncaught and takes down the process (and every session).
@@ -50,6 +53,7 @@ export function createApp(overrides = {}) {
     hub,
     config,
     persistence,
+    banners,
     listen: (port = config.PORT) => new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, () => resolve(server.address().port));

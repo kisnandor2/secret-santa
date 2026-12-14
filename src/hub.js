@@ -80,11 +80,11 @@ export function createHub({ store, heartbeatMs, authTimeoutMs, log }) {
     send(ws, { type: 'welcome', role, code, state: view.state, participantId, name: participantId ? store.participantName(code, participantId) : null });
     if (role === 'host') {
       send(ws, participantsUpdate(code));
-      if (view.state === 'drawn') {
+      if (view.state !== 'waiting') {
         send(ws, { type: 'draw_complete' });
         if (participantId) sendResult(ws, code, participantId);
       }
-    } else if (view.state === 'drawn') {
+    } else if (view.state !== 'waiting') {
       sendResult(ws, code, participantId);
     }
   }

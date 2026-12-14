@@ -8,5 +8,10 @@ cd "$(dirname "$0")"
 PORT="${1:-81}"
 [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || { echo "usage: $0 [port]" >&2; exit 1; }
 
+if [[ ! -f config/santa.json ]]; then
+  echo "config/santa.json is missing: copy config/santa.example.json and fill in your settings" >&2
+  exit 1
+fi
+
 HOST_PORT="$PORT" docker compose up -d --build
 echo "Secret Santa is running on http://localhost:${PORT}/"

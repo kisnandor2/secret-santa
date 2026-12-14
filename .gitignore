@@ -2,3 +2,8 @@ node_modules/
 test-results/
 playwright-report/
 .env*
+!.env.example
+collab/
+config/santa.json
+banners/*
+!banners/.gitkeep

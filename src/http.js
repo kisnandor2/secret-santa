@@ -2,7 +2,7 @@
 import path from 'node:path';
 import express from 'express';
 import { AppError, fail } from './errors.js';
-import { normalizeCode, parseCreateBody, parseJoinBody } from './validate.js';
+import { normalizeCode, parseCreateBody } from './validate.js';
 
 const CSP = [
   "default-src 'self'",
@@ -16,7 +16,9 @@ const CSP = [
   "form-action 'self'",
 ].join('; ');
 
-export function createHttpApp({ store, publicDir, log, persistence = null }) {
+export function createHttpApp({
+  store, publicDir, log, banners, maxEventDays, persistence = null, now = Date.now,
+}) {
   const app = express();
   app.disable('x-powered-by');
 
@@ -36,16 +38,11 @@ export function createHttpApp({ store, publicDir, log, persistence = null }) {
   api.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 
   api.post('/sessions', (req, res) => {
-    const out = store.createSession(parseCreateBody(req.body));
+    const parsed = parseCreateBody(req.body, { now: now(), maxEventDays });
+    if (parsed.event.banner !== null && !banners.resolve(parsed.event.banner)) fail('UNKNOWN_BANNER');
+    const out = store.createSession(parsed);
     log.info('session_created', { code: out.code, hostParticipates: out.participantId !== null });
     res.status(201).json(out);
-  });
-
-  api.post('/sessions/:code/join', (req, res) => {
-    const code = normalizeCode(req.params.code);
-    const out = store.join(code, parseJoinBody(req.body));
-    log.info('participant_joined', { code });
-    res.status(201).json({ code, ...out });
   });
 
   // One token -> one result, never a participant list: see persist.js's getArchivedResult.

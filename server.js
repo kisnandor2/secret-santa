@@ -1,11 +1,11 @@
-// Process entry: config, listen, signals — see plan-impl.md §10
+// Process entry: config file, listen, signals — see plan-impl.md §10
 import { createApp } from './src/app.js';
 import { createLogger } from './src/log.js';
 import { loadConfig } from './src/config.js';
 
 const config = loadConfig();
 const log = createLogger(config.LOG_LEVEL);
-const app = createApp({ log });
+const app = createApp({ ...config, log });
 const port = await app.listen();
 log.info('listening', { port });
 

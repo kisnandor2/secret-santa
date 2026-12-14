@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { assign } from '../src/draw.js';
+import { assign, shuffle } from '../src/draw.js';
 import { seededRandomInt } from './helpers/rng.js';
 
 const SEEDS = 200;
@@ -154,5 +154,36 @@ describe('draw', () => {
     assert.deepEqual(ids, copy);
     const frozen = Object.freeze(makeIds(5));
     assert.doesNotThrow(() => assign(frozen, seededRandomInt(3)));
+  });
+});
+
+describe('shuffle', () => {
+  it('returns a permutation and leaves the input untouched', () => {
+    const ids = Object.freeze(makeIds(12));
+    for (let seed = 1; seed <= 50; seed++) {
+      const out = shuffle(ids, seededRandomInt(seed));
+      assert.notEqual(out, ids);
+      assert.deepEqual([...out].sort(), [...ids].sort());
+    }
+  });
+
+  it('empty and single-item inputs come back as copies', () => {
+    const rnd = seededRandomInt(1);
+    assert.deepEqual(shuffle([], rnd), []);
+    const one = ['x'];
+    const out = shuffle(one, rnd);
+    assert.deepEqual(out, ['x']);
+    assert.notEqual(out, one);
+  });
+
+  it('uniformity for n=3 over 6000 runs: 6 orders, each 1000 +/- 200', () => {
+    const rnd = seededRandomInt(7);
+    const counts = new Map();
+    for (let run = 0; run < 6000; run++) {
+      const key = shuffle(['a', 'b', 'c'], rnd).join('');
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    assert.equal(counts.size, 6);
+    for (const [key, count] of counts) assert.ok(count >= 800 && count <= 1200, `${key} occurred ${count} times`);
   });
 });

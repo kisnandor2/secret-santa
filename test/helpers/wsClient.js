@@ -1,5 +1,6 @@
 // Promise-based WS test client and HTTP shortcuts — see plan-impl.md §11.1
 import { WebSocket } from 'ws';
+import { createBody, person } from './fixtures.js';
 
 const open = new Set();
 
@@ -88,22 +89,26 @@ async function post(url, body) {
   return { status: res.status, body: await res.json() };
 }
 
-export const createSession = (base, body) => post(`${base}/api/sessions`, body);
-export const join = (base, code, body) => post(`${base}/api/sessions/${code}/join`, body);
+export const createSession = (base, body = createBody()) => post(`${base}/api/sessions`, body);
 
-export async function setupRoom(base, wsUrl, { hostParticipates = true, joiners = 4 } = {}) {
-  const created = await createSession(base, hostParticipates ? { name: 'Host', funFact: 'hosts' } : { participate: false });
+// The host never learns a guest's token (it only travels by email), so tests read it from the store.
+export function inviteGuest(store, code, hostToken, name, funFact = '') {
+  const { participantId } = store.invite(code, hostToken, person(name, funFact));
+  const { token } = store.exportSession(code).participants.find((p) => p.id === participantId);
+  return { name, pid: participantId, token };
+}
+
+export async function setupRoom(srv, { hostParticipates = true, guests = 4 } = {}) {
+  const created = await createSession(srv.base, createBody({ participate: hostParticipates }));
   const { code, hostToken, participantId } = created.body;
   const host = { name: hostParticipates ? 'Host' : null, token: hostToken, pid: participantId };
-  host.ws = await openSocket(wsUrl, { auth: { code, token: hostToken } });
+  host.ws = await openSocket(srv.wsUrl, { auth: { code, token: hostToken } });
   await host.ws.next('welcome');
 
   const people = [];
-  for (let i = 1; i <= joiners; i++) {
-    const name = `P${i}`;
-    const res = await join(base, code, { name, funFact: `fact ${i}` });
-    const p = { name, token: res.body.token, pid: res.body.participantId };
-    p.ws = await openSocket(wsUrl, { auth: { code, token: p.token } });
+  for (let i = 1; i <= guests; i++) {
+    const p = inviteGuest(srv.app.store, code, hostToken, `P${i}`, `fact ${i}`);
+    p.ws = await openSocket(srv.wsUrl, { auth: { code, token: p.token } });
     await p.ws.next('welcome');
     people.push(p);
   }

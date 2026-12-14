@@ -3,3 +3,6 @@ node_modules
 test/e2e
 *.md
 .env*
+collab
+config
+banners

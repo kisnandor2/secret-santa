@@ -214,6 +214,50 @@ export function createStore({
     emit({ type: 'closed', code, reason: 'host' });
   }
 
+  // The sessions overview: its routes are reachable from the hosting addresses only, so these take no token.
+
+  // ending from the overview is ending by the host: the session is archived and stays readable
+  function end(code) {
+    getSession(code);
+    sessions.delete(code);
+    emit({ type: 'closed', code, reason: 'host' });
+  }
+
+  // gone for good: nothing is archived, so nothing of it can be looked up later
+  function remove(code) {
+    getSession(code);
+    sessions.delete(code);
+    emit({ type: 'closed', code, reason: 'deleted' });
+  }
+
+  // event: validated title, game name, theme and banner, replacing the old ones
+  function setEvent(code, event) {
+    getSession(code).event = { ...event };
+    emit({ type: 'event_changed', code });
+  }
+
+  function hostAccess(code) {
+    const s = getSession(code);
+    return { hostToken: s.hostToken, name: s.participants.get(s.hostParticipantId)?.name ?? null };
+  }
+
+  // counts only, never names or gifts
+  function summaries() {
+    return [...sessions.values()].map((s) => ({
+      code: s.code, state: s.state, createdAt: s.createdAt, deadline: s.deadline, event: { ...s.event },
+      participants: s.participants.size,
+      gifts: s.gifts.size,
+      opened: [...s.gifts.values()].filter((g) => g.opened).length,
+      claimed: s.claimed.size,
+    }));
+  }
+
+  // what anyone holding the code may know before joining: the look, and whether joining is still open
+  function publicView(code) {
+    const s = getSession(code);
+    return { event: { ...s.event }, joinable: s.state === 'waiting' };
+  }
+
   function matchFor(code, participantId) {
     const s = getSession(code);
     if (s.state === 'waiting') return null;
@@ -314,7 +358,7 @@ export function createStore({
       }]));
       sessions.set(data.code, {
         code: data.code, hostToken: data.hostToken, hostParticipantId: data.hostParticipantId,
-        createdAt: data.createdAt, state: data.state, deadline: data.deadline, event: { ...data.event },
+        createdAt: data.createdAt, state: data.state, deadline: data.deadline, event: { game: null, ...data.event },
         participants, gifts, boardOrder: [...data.boardOrder], claimed: new Set(data.claimed),
       });
     }
@@ -323,7 +367,7 @@ export function createStore({
 
   return {
     createSession, join, authenticate, removeParticipant, draw, writeGift, setGiftImage, giftImage, openPresents, unwrapGift,
-    deliver, claimGift, close, setDeadline, matchFor, ownGift, sentGift, stageOf, eventOf, hostView, board,
+    deliver, claimGift, close, end, remove, setEvent, hostAccess, summaries, publicView, setDeadline, matchFor, ownGift, sentGift, stageOf, eventOf, hostView, board,
     participantName,
     on, size: () => sessions.size, dispose, exportSession, restoreSessions,
   };

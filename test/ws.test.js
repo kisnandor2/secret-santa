@@ -687,14 +687,66 @@ describe('ws hub', () => {
   });
 
   describe('broadcasts: closed', () => {
-    it('sends session_closed then 4010 to everyone', async () => {
+    it('sends session_closed with reason host then 4010 to everyone', async () => {
       const room = await setupRoom(srv, { guests: 2 });
       room.host.ws.send({ type: 'close_session' });
       for (const p of [room.host, ...room.people]) {
-        await p.ws.next('session_closed');
+        const f = await p.ws.next('session_closed');
+        assert.equal(f.reason, 'host');
         const { code } = await p.ws.closed;
         assert.equal(code, 4010);
       }
+    });
+
+    it('store.end sends session_closed with reason host then 4010 to everyone', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      srv.app.store.end(room.code);
+      for (const p of [room.host, ...room.people]) {
+        const f = await p.ws.next('session_closed');
+        assert.equal(f.reason, 'host');
+        const { code } = await p.ws.closed;
+        assert.equal(code, 4010);
+      }
+    });
+
+    it('store.remove sends session_closed with reason deleted then 4010 to everyone', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      srv.app.store.remove(room.code);
+      for (const p of [room.host, ...room.people]) {
+        const f = await p.ws.next('session_closed');
+        assert.equal(f.reason, 'deleted');
+        const { code } = await p.ws.closed;
+        assert.equal(code, 4010);
+      }
+    });
+  });
+
+  describe('broadcasts: event_changed', () => {
+    it('sends event frame to all sockets (hosts and members) after store.setEvent', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      const newEvent = { name: 'Updated Party', game: 'Secret Valentine', theme: 'classic', banner: 'tree.png' };
+      srv.app.store.setEvent(room.code, newEvent);
+      for (const p of [room.host, ...room.people]) {
+        const f = await p.ws.next('event');
+        assert.equal(f.type, 'event');
+        assert.deepEqual(f.event, newEvent);
+      }
+    });
+
+    it('event frame carries a copy from store.eventOf', async () => {
+      const room = await setupRoom(srv, { guests: 2 });
+      const newEvent = { name: 'Office Party', game: null, theme: 'frost', banner: 'snow.png' };
+      srv.app.store.setEvent(room.code, newEvent);
+      const f = await room.host.ws.next('event');
+      assert.deepEqual(f.event, srv.app.store.eventOf(room.code));
+    });
+
+    it('participating host gets event frame too', async () => {
+      const room = await setupRoom(srv, { hostParticipates: true, guests: 2 });
+      const newEvent = { name: 'Team Event', game: 'Gift Swap', theme: 'celebration', banner: 'party.png' };
+      srv.app.store.setEvent(room.code, newEvent);
+      const f = await room.host.ws.next('event');
+      assert.deepEqual(f.event, newEvent);
     });
   });
 

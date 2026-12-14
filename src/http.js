@@ -6,7 +6,7 @@ import { loadAssets } from './assets.js';
 import { AppError, ERR, fail } from './errors.js';
 import { MAX_IMAGE_BYTES, parseImage } from './images.js';
 import { THEMES } from './themes.js';
-import { normalizeCode, parseCreateBody, parseJoinBody } from './validate.js';
+import { normalizeCode, parseCreateBody, parseEventBody, parseJoinBody } from './validate.js';
 
 const CSP = [
   "default-src 'self'",
@@ -82,6 +82,57 @@ export function createHttpApp({
     res.sendFile(path.resolve(banner.path), { headers: { 'Cache-Control': 'public, max-age=3600' } });
   });
 
+  // The look of a session before joining it; nothing about the people in it. An unknown or ended session
+  // is a normal answer to a lookup, not an error: the join form only learns that there is nothing to show.
+  api.get('/sessions/:code/public', (req, res) => {
+    const code = normalizeCode(req.params.code);
+    try {
+      res.json(store.publicView(code));
+    } catch (err) {
+      if (err.code !== 'NOT_FOUND') throw err;
+      res.json({ event: null, joinable: false });
+    }
+  });
+
+  // the sessions overview: everything here is for the hosting addresses only
+  const admin = express.Router();
+  admin.use((req, res, next) => {
+    if (!canHostFrom(clientAddress(req))) fail('HOST_NOT_ALLOWED');
+    next();
+  });
+  admin.get('/sessions', (req, res) => res.json({ live: store.summaries(), ended: persistence?.listArchived() ?? [] }));
+  admin.post('/sessions/:code/host', (req, res) => {
+    const code = normalizeCode(req.params.code);
+    res.json({ code, ...store.hostAccess(code) });
+  });
+  admin.put('/sessions/:code/event', (req, res) => {
+    const code = normalizeCode(req.params.code);
+    const event = parseEventBody(req.body);
+    if (event.banner !== null && !banners.resolve(event.banner)) fail('UNKNOWN_BANNER');
+    store.setEvent(code, event);
+    log.info('admin_event_changed', { code });
+    res.status(204).end();
+  });
+  admin.post('/sessions/:code/end', (req, res) => {
+    const code = normalizeCode(req.params.code);
+    store.end(code);
+    log.info('admin_session_ended', { code });
+    res.status(204).end();
+  });
+  admin.delete('/sessions/:code', (req, res) => {
+    const code = normalizeCode(req.params.code);
+    store.remove(code);
+    log.info('admin_session_deleted', { code });
+    res.status(204).end();
+  });
+  admin.delete('/archive/:archiveId', (req, res) => {
+    const archiveId = /^\d{1,15}$/.test(req.params.archiveId) ? Number(req.params.archiveId) : null;
+    if (archiveId === null || !persistence?.deleteArchived(archiveId)) fail('NOT_FOUND', 'No such ended session.');
+    log.info('admin_archive_deleted', { archiveId });
+    res.status(204).end();
+  });
+  api.use('/admin', admin);
+
   api.post('/sessions', (req, res) => {
     if (!canHostFrom(clientAddress(req))) fail('HOST_NOT_ALLOWED');
     const parsed = parseCreateBody(req.body);
@@ -131,9 +182,8 @@ export function createHttpApp({
 
   api.get('/sessions/:code/result', (req, res) => {
     const code = normalizeCode(req.params.code);
-    const result = persistence?.getArchivedResult(code, req.query.token) ?? null;
-    if (!result) fail('NOT_FOUND', 'No gift found for that session and token.');
-    res.json(result);
+    // null when there is nothing to find (never drawn, deleted, wrong token): a normal answer, not an error
+    res.json(persistence?.getArchivedResult(code, req.query.token) ?? null);
   });
 
   api.use((req, res) => res.status(404).json({ error: 'NOT_FOUND', message: 'Unknown API endpoint.' }));

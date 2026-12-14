@@ -14,6 +14,13 @@ accounts and no email. Sessions are persisted to SQLite so they survive a restar
 - Only the host sees the presents: one wrapped box per gift, and how many are
   still missing. The host opens them one by one, then delivers them. Each
   receiver opens their own gift, and nobody else ever sees it.
+- Each session has a title, a name for the game (Secret Gifter unless you call it
+  something else, e.g. Secret Valentine), a theme and a banner. The join link
+  shows them before anyone joins.
+- From a hosting address, **All sessions** on the start page lists every session
+  on the server with its stage and counts: open any of them as host, change its
+  title, game name, theme or banner (everyone in it sees the change at once), end
+  it, or delete it for good, ended ones included.
 - Everyone is placed in one random circle, so nobody draws themselves and no two
   people draw each other.
 - Sessions never expire. Only the host ends a session.
@@ -42,7 +49,7 @@ folder deletes every session and archived result.
 
 ### Upgrading from an older version
 
-Databases from this version's predecessors with deadlines (schema 2 and 3)
+Databases from this version's predecessors with deadlines (schema 2 to 4)
 are upgraded in place on startup. Databases from the first open-join and the
 invite-only builds have another layout; the app refuses to start on them rather
 than guess. Move such a file aside once:

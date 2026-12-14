@@ -1,8 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  normalizeCode, parseName, parseFunFact, parseEventName, parseTheme, parseBanner,
-  parseGiftText, parseOptionalGiftText, parseDeadline, parseJoinBody, parseCreateBody, BANNER_NAME,
+  normalizeCode, parseName, parseFunFact, parseEventName, parseGameName, parseTheme, parseBanner,
+  parseGiftText, parseOptionalGiftText, parseDeadline, parseJoinBody, parseEventBody, parseCreateBody, BANNER_NAME,
 } from '../src/validate.js';
 import { AppError } from '../src/errors.js';
 
@@ -123,6 +123,35 @@ describe('parseEventName', () => {
 
   it('rejects over 60 characters', () => {
     assert.throws(() => parseEventName('x'.repeat(61)), { code: 'INVALID_INPUT' });
+  });
+});
+
+describe('parseGameName', () => {
+  it('returns null for blank input', () => {
+    assert.equal(parseGameName(undefined), null);
+    assert.equal(parseGameName(null), null);
+    assert.equal(parseGameName(''), null);
+  });
+
+  it('normalizes whitespace', () => {
+    assert.equal(parseGameName('  Secret Valentine  '), 'Secret Valentine');
+  });
+
+  it('rejects names shorter than 1 character', () => {
+    assert.throws(() => parseGameName('   '), { code: 'INVALID_INPUT' });
+  });
+
+  it('accepts up to 40 characters', () => {
+    const name = 'x'.repeat(40);
+    assert.equal(parseGameName(name), name);
+  });
+
+  it('rejects over 40 characters', () => {
+    assert.throws(() => parseGameName('x'.repeat(41)), { code: 'INVALID_INPUT' });
+  });
+
+  it('rejects non-string input', () => {
+    assert.throws(() => parseGameName(123), { code: 'INVALID_INPUT' });
   });
 });
 
@@ -300,6 +329,51 @@ describe('parseJoinBody', () => {
   });
 });
 
+describe('parseEventBody', () => {
+  it('parses all event fields with defaults to null', () => {
+    const result = parseEventBody({});
+    assert.equal(result.name, null);
+    assert.equal(result.game, null);
+    assert.equal(result.theme, null);
+    assert.equal(result.banner, null);
+  });
+
+  it('parses eventName field to name', () => {
+    const result = parseEventBody({ eventName: 'Office Party' });
+    assert.equal(result.name, 'Office Party');
+  });
+
+  it('parses gameName field to game', () => {
+    const result = parseEventBody({ gameName: 'Secret Valentine' });
+    assert.equal(result.game, 'Secret Valentine');
+  });
+
+  it('parses theme and banner', () => {
+    const result = parseEventBody({ theme: 'classic', banner: 'tree.png' });
+    assert.equal(result.theme, 'classic');
+    assert.equal(result.banner, 'tree.png');
+  });
+
+  it('rejects non-object body', () => {
+    assert.throws(() => parseEventBody(null), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseEventBody('string'), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseEventBody([]), { code: 'INVALID_INPUT' });
+    assert.throws(() => parseEventBody(123), { code: 'INVALID_INPUT' });
+  });
+
+  it('propagates validation errors from parseGameName', () => {
+    assert.throws(() => parseEventBody({ gameName: 'x'.repeat(41) }), { code: 'INVALID_INPUT' });
+  });
+
+  it('propagates validation errors from parseTheme', () => {
+    assert.throws(() => parseEventBody({ theme: 'invalid' }), { code: 'INVALID_INPUT' });
+  });
+
+  it('propagates validation errors from parseBanner', () => {
+    assert.throws(() => parseEventBody({ banner: 'bad' }), { code: 'UNKNOWN_BANNER' });
+  });
+});
+
 describe('parseCreateBody', () => {
   it('defaults participate to true', () => {
     const result = parseCreateBody({ name: 'Host' });
@@ -321,8 +395,9 @@ describe('parseCreateBody', () => {
   });
 
   it('passes through event fields or null', () => {
-    const result = parseCreateBody({ name: 'Host', eventName: 'Party', theme: 'classic', banner: 'tree.png' });
+    const result = parseCreateBody({ name: 'Host', eventName: 'Party', gameName: 'Secret Valentine', theme: 'classic', banner: 'tree.png' });
     assert.equal(result.event.name, 'Party');
+    assert.equal(result.event.game, 'Secret Valentine');
     assert.equal(result.event.theme, 'classic');
     assert.equal(result.event.banner, 'tree.png');
   });
@@ -330,6 +405,7 @@ describe('parseCreateBody', () => {
   it('defaults event fields to null', () => {
     const result = parseCreateBody({ name: 'Host' });
     assert.equal(result.event.name, null);
+    assert.equal(result.event.game, null);
     assert.equal(result.event.theme, null);
     assert.equal(result.event.banner, null);
   });

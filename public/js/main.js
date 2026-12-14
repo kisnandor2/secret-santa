@@ -24,7 +24,11 @@ const s = {
   screen: 'landing',       // landing | hostCreate | join (only while there is no identity)
   canHost: null,           // from /api/capabilities: null until known, then true/false
   decorations: null,       // from /api/decorations: { themes, banners }, null until known
-  joinCode: '',
+  joinDraft: { code: '', name: '', fact: '' }, // the join form's fields, kept across renders
+  joinEvent: null,         // the look of the session being joined, once looked up by its code
+  sessionList: null,       // the sessions overview: { live, ended }, null while loading
+  sessionListError: null,
+  editing: null,           // code of the live session whose event is being edited in the overview
   id: null,                // { code, token, role, name } once created/joined/resumed
   conn: null,              // socket handle
   welcomed: false,
@@ -239,15 +243,18 @@ function onMessage(msg) {
     case 'removed':
       endWith(MESSAGES[4011]);
       return;
+    case 'event':
+      s.event = msg.event;
+      break;
     case 'session_closed': {
       if (s.ended) return; // a more specific message arrived first
       const code = s.code;
       const token = s.id?.token;
-      // an organizer who didn't take part has no match and no gift: nothing in the archive to look up
-      const tookPart = s.participantId !== null;
+      // a deleted session left nothing behind; an organizer who didn't take part has nothing in the archive either
+      const tookPart = s.participantId !== null && msg.reason !== 'deleted';
       const wasOpened = s.matchOpened; // don't re-close a box the person already tapped open
       // set synchronously: the 4010 close that follows is a no-op once s.ended is set (see onTerminal)
-      s.ended = 'The host ended the session.';
+      s.ended = msg.reason === 'deleted' ? 'The host deleted this session.' : 'The host ended the session.';
       resetSessionState();
       s.matchOpened = wasOpened;
       try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
@@ -423,11 +430,86 @@ function onClaim() {
   if (send({ type: 'claim_gift' }, { pending: 'claim_gift' })) render();
 }
 
+// the join form's fields live in state, so the session's look can arrive and redraw it without losing them
+const onJoinDraft = (change) => { Object.assign(s.joinDraft, change); };
+
+// only something shaped like a session code is looked up; anything else could never be found
+const CODE_SHAPE = /^[A-Z]{3,10}-\d{3}$/i;
+
+function lookUpJoin(code) {
+  if (!CODE_SHAPE.test(code)) return;
+  api.getPublicSession(code).then((found) => {
+    if (s.joinDraft.code.trim().toUpperCase() !== code.trim().toUpperCase()) return; // typed another code meanwhile
+    s.joinEvent = found?.event ?? null;
+    if (!s.id && !s.ended && s.screen === 'join') render();
+  });
+}
+
+function loadSessions() {
+  s.sessionListError = null;
+  render();
+  return api.listSessions().then((list) => { s.sessionList = list; }, (e) => { s.sessionListError = e.message; }).then(render);
+}
+
+async function sessionAction(run) {
+  try {
+    await run();
+  } catch (e) {
+    toast(e.message);
+  }
+  await loadSessions();
+}
+
+const titleOf = (session) => session.event.name ?? views.gameOf(session.event);
+
+const sessionActions = {
+  async open(session) {
+    try {
+      const { code, hostToken, name } = await api.hostAccess(session.code);
+      afterAuth({ code, token: hostToken, role: 'host', name });
+    } catch (e) {
+      toast(e.message);
+      await loadSessions();
+    }
+  },
+  edit(session) { s.editing = session.code; render(); },
+  cancelEdit() { s.editing = null; render(); },
+  // errors go back to the form, which shows them next to the fields
+  async saveEdit(session, body) {
+    await api.setSessionEvent(session.code, body);
+    s.editing = null;
+    await loadSessions();
+  },
+  async end(session) {
+    const ok = await confirmer.ask(`End ${titleOf(session)}?`, 'Everyone is disconnected. Matches and gifts stay readable for everyone who took part.', 'End session');
+    if (ok) await sessionAction(() => api.endSession(session.code));
+  },
+  async deleteLive(session) {
+    const ok = await confirmer.ask(`Delete ${titleOf(session)} for good?`,
+      'Everyone is disconnected, and nothing of it can be looked up afterwards: names, gifts and photos are gone.', 'Delete for good');
+    if (ok) await sessionAction(() => api.deleteSession(session.code));
+  },
+  async deleteEnded(session) {
+    const ok = await confirmer.ask(`Delete ${titleOf(session)} for good?`,
+      'Nobody can look up their match or gifts from it afterwards: names, gifts and photos are gone.', 'Delete for good');
+    if (ok) await sessionAction(() => api.deleteEndedSession(session.archiveId));
+  },
+};
+
 // the page's look: the session's own theme, or on the create form the one being tried out
+// the event on screen: the live session's, an archived one's, or the one about to be joined
+function shownEvent() {
+  if (s.event) return s.event;
+  if (s.ended) return s.endedResult?.event ?? null;
+  return !s.id && s.screen === 'join' ? s.joinEvent : null;
+}
+
 function applyTheme() {
-  const theme = s.event?.theme ?? (!s.id && s.screen === 'hostCreate' ? s.previewTheme : null);
+  const event = shownEvent();
+  const theme = event?.theme ?? (!s.id && s.screen === 'hostCreate' ? s.previewTheme : null);
   if (theme) document.documentElement.dataset.theme = theme;
   else delete document.documentElement.dataset.theme;
+  document.title = event?.name ?? views.gameOf(event);
 }
 
 // no render: re-colouring the page must not rebuild the form and lose what was typed
@@ -444,7 +526,11 @@ function backToStart() {
   forgetPhotos();
   s.matchOpened = false;
   s.screen = 'landing';
-  s.joinCode = '';
+  s.joinDraft = { code: '', name: '', fact: '' };
+  s.joinEvent = null;
+  s.sessionList = null;
+  s.sessionListError = null;
+  s.editing = null;
   try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
   render();
 }
@@ -530,13 +616,22 @@ function currentView() {
     });
   }
   if (s.screen === 'join') {
-    return views.renderJoin({ code: s.joinCode, onJoin, onBack: backToStart });
+    return views.renderJoin({
+      draft: s.joinDraft, event: s.joinEvent, onDraft: onJoinDraft, onCodeChange: lookUpJoin, onJoin, onBack: backToStart,
+    });
+  }
+  if (s.screen === 'sessions' && s.canHost) {
+    return views.renderSessions({
+      list: s.sessionList, error: s.sessionListError, editing: s.editing, decorations: s.decorations,
+      onRefresh: loadSessions, onBack: backToStart, actions: sessionActions,
+    });
   }
   return views.renderLanding({
     remembered: identity.loadRemembered(),
     canHost: s.canHost,
     onHost: () => { s.screen = 'hostCreate'; render(); },
     onParticipant: () => { s.screen = 'join'; render(); },
+    onSessions: () => { s.screen = 'sessions'; loadSessions(); },
     onContinue: async () => {
       const r = identity.loadRemembered();
       if (!r) { render(); return; }
@@ -609,7 +704,8 @@ function render() {
   if (sess) { startConnection(sess); return; }
 
   if (urlCode) {
-    s.joinCode = urlCode; // prefilled if they pick Participant
+    s.joinDraft.code = urlCode; // prefilled if they pick Participant
+    lookUpJoin(urlCode);
     if (!identity.loadRemembered()) s.screen = 'join';
   }
   render();

@@ -376,12 +376,14 @@ describe('persist', () => {
     // each gift names its receiver: the one you got names you, the one you sent names your match
     const hostMatch = snap.participants.find((p) => p.id === hostParticipant.assignedTo);
     assert.deepEqual(persistence.getArchivedResult(code, hostParticipant.token), {
+      event: { name: null, game: null, theme: null, banner: null },
       assignedName: hostMatch.name, assignedFunFact: hostMatch.funFact,
       text: `Gift text for ${hostParticipant.id}`, image: false,
       sent: `Gift text for ${hostParticipant.assignedTo}`, sentImage: false,
     });
 
     const bobResult = persistence.getArchivedResult(code, bobParticipant.token);
+    assert.deepEqual(bobResult.event, { name: null, game: null, theme: null, banner: null });
     assert.equal(bobResult.text, `Gift text for ${bobParticipant.id}`);
     assert.equal(bobResult.image, false);
     assert.equal(bobResult.sent, `Gift text for ${bobParticipant.assignedTo}`);
@@ -402,7 +404,7 @@ describe('persist', () => {
     store.close(code, hostToken);
 
     assert.deepEqual(persistence.getArchivedResult(code, bob.token),
-      { assignedName: bobMatch.name, assignedFunFact: bobMatch.funFact, text: null, image: false, sent: null, sentImage: false });
+      { event: { name: null, game: null, theme: null, banner: null }, assignedName: bobMatch.name, assignedFunFact: bobMatch.funFact, text: null, image: false, sent: null, sentImage: false });
     persistence.close();
   });
 
@@ -518,6 +520,7 @@ describe('persist', () => {
     const persistence2 = createPersistence({ dbPath, store, log, now: () => 3000 });
     const hostParticipant = snap.participants.find((p) => p.id === participantId);
     const result = persistence2.getArchivedResult(code, hostParticipant.token);
+    assert.ok(result.event);
     assert.equal(result.text, null);
     assert.equal(result.assignedName, snap.participants.find((p) => p.id === hostParticipant.assignedTo).name);
     persistence2.close();
@@ -556,6 +559,7 @@ describe('persist', () => {
       const persistence2 = createPersistence({ dbPath, store, log, now: () => 3000 });
       const hostParticipant = snap.participants.find((p) => p.id === participantId);
       const result = persistence2.getArchivedResult(code, hostParticipant.token);
+      assert.ok(result.event);
       assert.equal(result.text, null);
       assert.equal(result.assignedName, snap.participants.find((p) => p.id === hostParticipant.assignedTo).name);
       persistence2.close();
@@ -1080,6 +1084,8 @@ describe('persist', () => {
       ALTER TABLE gifts_archive_v3 RENAME TO gifts_archive;
       DROP TABLE gift_images;
       DROP TABLE gift_images_archive;
+      ALTER TABLE sessions DROP COLUMN game_name;
+      ALTER TABLE sessions_archive DROP COLUMN game_name;
       PRAGMA user_version = 3;
     `);
     db.close();
@@ -1088,7 +1094,7 @@ describe('persist', () => {
     assert.equal(session.code, code);
     persistence.close();
     const check = new DatabaseSync(dbPath);
-    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 4);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 5);
     const insert = check.prepare('INSERT INTO gifts (code, giver_id, id, text, opened) VALUES (?, ?, ?, ?, ?)');
     insert.run('TEST-999', 'giver1', 'gift1', null, 0);
     const [row] = check.prepare('SELECT * FROM gifts WHERE code = ?').all('TEST-999');
@@ -1144,7 +1150,11 @@ describe('persist', () => {
     first.close();
     // turn the file back into what the previous build wrote: no deadline columns, no photo tables, schema 2
     const db = new DatabaseSync(dbPath);
-    db.exec('ALTER TABLE sessions DROP COLUMN deadline; ALTER TABLE sessions_archive DROP COLUMN deadline; DROP TABLE gift_images; DROP TABLE gift_images_archive; PRAGMA user_version = 2');
+    db.exec(`
+      ALTER TABLE sessions DROP COLUMN deadline; ALTER TABLE sessions_archive DROP COLUMN deadline;
+      ALTER TABLE sessions DROP COLUMN game_name; ALTER TABLE sessions_archive DROP COLUMN game_name;
+      DROP TABLE gift_images; DROP TABLE gift_images_archive; PRAGMA user_version = 2;
+    `);
     db.close();
 
     const persistence = createPersistence({ dbPath, store: makeStore(), log: fakeLog(), now: () => 1000 });
@@ -1153,7 +1163,7 @@ describe('persist', () => {
     assert.equal(session.deadline, null);
     persistence.close();
     const check = new DatabaseSync(dbPath);
-    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 4);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 5);
     check.close();
   });
 
@@ -1223,7 +1233,7 @@ describe('persist', () => {
 
       const db = new DatabaseSync(dbPath);
       const { user_version } = db.prepare('PRAGMA user_version').get();
-      assert.equal(user_version, 4);
+      assert.equal(user_version, 5);
 
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
       const tableNames = tables.map((t) => t.name);
@@ -1263,5 +1273,208 @@ describe('persist', () => {
       fs.chmodSync(dbPath, 0o644);
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('a schema 4 database upgrades in place and keeps its rows', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store1 = makeStore();
+    const first = createPersistence({ dbPath, store: store1, log: fakeLog(), now: () => 1000 });
+    const { code } = store1.createSession(hostInput({ participate: true, event: { name: 'Test Event', game: 'Test Game' } }));
+    store1.join(code, person('Alice', 'af'));
+    first.close();
+    const db1 = new DatabaseSync(dbPath);
+    db1.exec('ALTER TABLE sessions DROP COLUMN game_name');
+    db1.exec('ALTER TABLE sessions_archive DROP COLUMN game_name');
+    db1.exec('PRAGMA user_version = 4');
+    db1.close();
+    const persistence = createPersistence({ dbPath, store: makeStore(), log: fakeLog(), now: () => 1000 });
+    const [session] = persistence.loadAll();
+    assert.equal(session.code, code);
+    assert.equal(session.event.name, 'Test Event');
+    assert.equal(session.event.game, null);
+    persistence.close();
+    const check = new DatabaseSync(dbPath);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 5);
+    const cols = check.prepare("SELECT * FROM pragma_table_info('sessions') WHERE name = 'game_name'").all();
+    assert.equal(cols.length, 1);
+    check.close();
+  });
+
+  it('game name round trip through loadAll and archive', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code, hostToken } = store.createSession(hostInput({ event: { game: 'Secret Valentine' } }));
+    const [loaded] = persistence.loadAll();
+    assert.equal(loaded.event.game, 'Secret Valentine');
+    store.join(code, person('Alice'));
+    store.join(code, person('Bob'));
+    store.join(code, person('Charlie'));
+    store.draw(code, hostToken, DEADLINE);
+    store.close(code, hostToken);
+    const archived = persistence.listArchived();
+    assert.equal(archived[0].event.game, 'Secret Valentine');
+    persistence.close();
+  });
+
+  it('event_changed is persisted and loadAll reflects the new event', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code } = store.createSession(hostInput({ event: { name: 'Old Event', game: 'Old Game', theme: 'winter', banner: 'old.png' } }));
+    store.setEvent(code, { name: 'New Event', game: 'New Game', theme: 'festive', banner: 'new.png' });
+    const [loaded] = persistence.loadAll();
+    assert.equal(loaded.event.name, 'New Event');
+    assert.equal(loaded.event.game, 'New Game');
+    assert.equal(loaded.event.theme, 'festive');
+    assert.equal(loaded.event.banner, 'new.png');
+    persistence.close();
+  });
+
+  it('remove() purges live rows and leaves nothing in archive tables, while end() archives', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 1000 });
+    const { code: code1, hostToken: ht1 } = store.createSession(hostInput({ participate: true }));
+    store.join(code1, person('Alice'));
+    store.join(code1, person('Bob'));
+    store.draw(code1, ht1, DEADLINE);
+    const snap1 = store.exportSession(code1);
+    for (const p of snap1.participants) store.writeGift(code1, p.token, 'gift');
+    store.setGiftImage(code1, snap1.participants[0].token, { type: 'image/png', bytes: Buffer.from('x') });
+    store.remove(code1);
+    const db = new DatabaseSync(dbPath);
+    assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE code = ?').get(code1).cnt, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM participants WHERE code = ?').get(code1).cnt, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM gifts WHERE code = ?').get(code1).cnt, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM gift_images WHERE code = ?').get(code1).cnt, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM sessions_archive').get().cnt, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM participants_archive').get().cnt, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM gifts_archive').get().cnt, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS cnt FROM gift_images_archive').get().cnt, 0);
+    db.close();
+    const { code: code2, hostToken: ht2 } = store.createSession(hostInput({ participate: true }));
+    store.join(code2, person('Charlie'));
+    store.join(code2, person('Dana'));
+    store.draw(code2, ht2, DEADLINE);
+    const snap2 = store.exportSession(code2);
+    for (const p of snap2.participants) store.writeGift(code2, p.token, 'gift2');
+    store.end(code2);
+    const db2 = new DatabaseSync(dbPath);
+    assert.equal(db2.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE code = ?').get(code2).cnt, 0);
+    assert.equal(db2.prepare('SELECT COUNT(*) AS cnt FROM sessions_archive').get().cnt, 1);
+    assert.ok(db2.prepare('SELECT COUNT(*) AS cnt FROM participants_archive').get().cnt > 0);
+    assert.ok(db2.prepare('SELECT COUNT(*) AS cnt FROM gifts_archive').get().cnt > 0);
+    db2.close();
+    persistence.close();
+  });
+
+  it('listArchived returns correct counts and order with two archived sessions', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    let nowValue = 1000;
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => nowValue });
+    const { code: code1, hostToken: ht1 } = store.createSession(hostInput({ participate: true, event: { name: 'First' } }));
+    store.join(code1, person('Alice'));
+    store.join(code1, person('Bob'));
+    store.draw(code1, ht1, DEADLINE);
+    const snap1 = store.exportSession(code1);
+    for (const p of snap1.participants) store.writeGift(code1, p.token, 'gift1');
+    nowValue = 2000;
+    store.close(code1, ht1);
+    const { code: code2, hostToken: ht2 } = store.createSession(hostInput({ participate: true, event: { name: 'Second' } }));
+    store.join(code2, person('Charlie'));
+    store.join(code2, person('Dana'));
+    store.draw(code2, ht2, DEADLINE);
+    const snap2 = store.exportSession(code2);
+    for (const p of snap2.participants) store.writeGift(code2, p.token, 'gift2');
+    store.openPresents(code2, ht2);
+    store.board(code2).forEach((box) => store.unwrapGift(code2, ht2, box.id));
+    store.deliver(code2, ht2);
+    store.claimGift(code2, snap2.participants[0].token);
+    nowValue = 3000;
+    store.close(code2, ht2);
+    const archived = persistence.listArchived();
+    assert.equal(archived.length, 2);
+    assert.equal(archived[0].code, code2);
+    assert.equal(archived[0].closedAt, 3000);
+    assert.equal(archived[0].event.name, 'Second');
+    assert.equal(archived[0].participants, 3);
+    assert.equal(archived[0].gifts, 3);
+    assert.equal(archived[0].opened, 3);
+    assert.equal(archived[0].claimed, 1);
+    assert.equal(archived[1].code, code1);
+    assert.equal(archived[1].closedAt, 2000);
+    assert.equal(archived[1].event.name, 'First');
+    assert.equal(archived[1].participants, 3);
+    assert.equal(archived[1].gifts, 3);
+    assert.equal(archived[1].opened, 0);
+    assert.equal(archived[1].claimed, 0);
+    persistence.close();
+  });
+
+  it('deleteArchived returns true then false and removes photo rows', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken } = store.createSession(hostInput({ participate: true }));
+    store.join(code, person('Alice'));
+    store.join(code, person('Bob'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) {
+      store.writeGift(code, p.token, 'gift');
+      store.setGiftImage(code, p.token, { type: 'image/png', bytes: Buffer.from('photo') });
+    }
+    store.close(code, hostToken);
+    const archived = persistence.listArchived();
+    assert.equal(archived.length, 1);
+    const archiveId = archived[0].archiveId;
+    const db = new DatabaseSync(dbPath);
+    assert.ok(db.prepare('SELECT COUNT(*) AS cnt FROM gift_images_archive WHERE archive_id = ?').get(archiveId).cnt > 0);
+    db.close();
+    assert.equal(persistence.deleteArchived(archiveId), true);
+    assert.equal(persistence.deleteArchived(archiveId), false);
+    const db2 = new DatabaseSync(dbPath);
+    assert.equal(db2.prepare('SELECT COUNT(*) AS cnt FROM sessions_archive WHERE archive_id = ?').get(archiveId).cnt, 0);
+    assert.equal(db2.prepare('SELECT COUNT(*) AS cnt FROM participants_archive WHERE archive_id = ?').get(archiveId).cnt, 0);
+    assert.equal(db2.prepare('SELECT COUNT(*) AS cnt FROM gifts_archive WHERE archive_id = ?').get(archiveId).cnt, 0);
+    assert.equal(db2.prepare('SELECT COUNT(*) AS cnt FROM gift_images_archive WHERE archive_id = ?').get(archiveId).cnt, 0);
+    db2.close();
+    persistence.close();
+  });
+
+  it('getArchivedResult includes event field with all event properties', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, 'test.db');
+    const store = makeStore();
+    const persistence = createPersistence({ dbPath, store, log: fakeLog(), now: () => 2000 });
+    const { code, hostToken, participantId } = store.createSession(hostInput({
+      participate: true,
+      event: { name: 'Holiday Party', game: 'Secret Valentine', theme: 'festive', banner: 'tree.png' },
+    }));
+    store.join(code, person('Alice'));
+    store.join(code, person('Bob'));
+    store.draw(code, hostToken, DEADLINE);
+    const snap = store.exportSession(code);
+    for (const p of snap.participants) store.writeGift(code, p.token, 'gift');
+    const hostParticipant = snap.participants.find((p) => p.id === participantId);
+    store.close(code, hostToken);
+    const result = persistence.getArchivedResult(code, hostParticipant.token);
+    assert.deepEqual(result.event, { name: 'Holiday Party', game: 'Secret Valentine', theme: 'festive', banner: 'tree.png' });
+    persistence.close();
   });
 });

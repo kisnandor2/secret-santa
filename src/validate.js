@@ -49,6 +49,11 @@ export function parseEventName(raw) {
   return isBlank(raw) ? null : parseText(raw, 'Event name', 1, 60);
 }
 
+// what the game is called on the page ("Secret Valentine"); null means the default, Secret Gifter
+export function parseGameName(raw) {
+  return isBlank(raw) ? null : parseText(raw, 'Game name', 1, 40);
+}
+
 export function parseTheme(raw) {
   if (isBlank(raw)) return null;
   if (typeof raw !== 'string' || !themeById(raw)) fail('INVALID_INPUT', 'Unknown theme.');
@@ -89,10 +94,20 @@ export function parseJoinBody(body) {
   return { ...parseName(body.name), funFact: parseFunFact(body.funFact) };
 }
 
-/** A new session: an optional name, theme and banner for the event, and whether the host takes part. */
-export function parseCreateBody(body) {
+/** The event's look and titles, every field optional: from the create form and from the overview's edit. */
+export function parseEventBody(body) {
   if (!isPlainObject(body)) fail('INVALID_INPUT', 'Request body must be a JSON object.');
-  const event = { name: parseEventName(body.eventName), theme: parseTheme(body.theme), banner: parseBanner(body.banner) };
+  return {
+    name: parseEventName(body.eventName),
+    game: parseGameName(body.gameName),
+    theme: parseTheme(body.theme),
+    banner: parseBanner(body.banner),
+  };
+}
+
+/** A new session: the event (see parseEventBody), and whether the host takes part. */
+export function parseCreateBody(body) {
+  const event = parseEventBody(body);
   const participate = body.participate === undefined ? true : body.participate;
   if (typeof participate !== 'boolean') fail('INVALID_INPUT', 'participate must be true or false.');
   if (!participate) return { participate: false, event };

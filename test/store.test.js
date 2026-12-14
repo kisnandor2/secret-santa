@@ -109,7 +109,7 @@ describe('store', () => {
 
     it('copies the event settings', () => {
       const store = make();
-      const event = { name: 'Office party', theme: 'celebration', banner: 'party' };
+      const event = { name: 'Office party', game: null, theme: 'celebration', banner: 'party' };
       const out = store.createSession(hostInput({ event }));
       event.name = 'changed';
       assert.equal(store.eventOf(out.code).name, 'Office party');
@@ -986,7 +986,7 @@ describe('store', () => {
   describe('eventOf', () => {
     it('returns a copy of event settings', () => {
       const store = make();
-      const event = { name: 'Office party', theme: 'celebration', banner: 'party' };
+      const event = { name: 'Office party', game: null, theme: 'celebration', banner: 'party' };
       const out = store.createSession(hostInput({ event }));
       const event1 = store.eventOf(out.code);
       assert.deepEqual(event1, event);
@@ -1030,6 +1030,241 @@ describe('store', () => {
       throwsCode(() => store.close('NOPE-123', r.hostToken), 'NOT_FOUND');
       throwsCode(() => store.close(r.c, r.guests[0].token), 'FORBIDDEN');
       assert.equal(store.size(), 1);
+    });
+  });
+
+  describe('end', () => {
+    it('removes the session and emits closed with reason host', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      events.length = 0;
+      store.end(r.c);
+      assert.equal(store.size(), 0);
+      assert.deepEqual(events, [{ type: 'closed', code: r.c, reason: 'host' }]);
+      throwsCode(() => store.hostView(r.c), 'NOT_FOUND');
+    });
+
+    it('throws NOT_FOUND for unknown code', () => {
+      const store = make();
+      throwsCode(() => store.end('NOPE-123'), 'NOT_FOUND');
+    });
+
+    it('throws NOT_FOUND when called twice', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      store.end(r.c);
+      throwsCode(() => store.end(r.c), 'NOT_FOUND');
+    });
+  });
+
+  describe('remove', () => {
+    it('removes the session and emits closed with reason deleted', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      events.length = 0;
+      store.remove(r.c);
+      assert.equal(store.size(), 0);
+      assert.deepEqual(events, [{ type: 'closed', code: r.c, reason: 'deleted' }]);
+      throwsCode(() => store.hostView(r.c), 'NOT_FOUND');
+    });
+
+    it('throws NOT_FOUND for unknown code', () => {
+      const store = make();
+      throwsCode(() => store.remove('NOPE-123'), 'NOT_FOUND');
+    });
+
+    it('throws NOT_FOUND when called twice', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      store.remove(r.c);
+      throwsCode(() => store.remove(r.c), 'NOT_FOUND');
+    });
+  });
+
+  describe('setEvent', () => {
+    it('replaces the event and emits event_changed', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      events.length = 0;
+      const newEvent = { name: 'New Party', game: 'Secret Valentine', theme: 'classic', banner: 'tree.png' };
+      store.setEvent(r.c, newEvent);
+      assert.deepEqual(events, [{ type: 'event_changed', code: r.c }]);
+      const retrieved = store.eventOf(r.c);
+      assert.deepEqual(retrieved, newEvent);
+    });
+
+    it('copies the event so mutations do not affect the store', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      const event = { name: 'Office party', game: 'Secret Santa', theme: 'frost', banner: 'snow.png' };
+      store.setEvent(r.c, event);
+      event.name = 'changed';
+      event.game = 'changed';
+      assert.equal(store.eventOf(r.c).name, 'Office party');
+      assert.equal(store.eventOf(r.c).game, 'Secret Santa');
+    });
+
+    it('persists across exportSession and restoreSessions', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      const event = { name: 'Team Event', game: 'Gift Exchange', theme: 'celebration', banner: 'party.png' };
+      store.setEvent(r.c, event);
+      const snap = store.exportSession(r.c);
+      assert.deepEqual(snap.event, event);
+      const fresh = make();
+      fresh.restoreSessions([snap]);
+      assert.deepEqual(fresh.eventOf(r.c), event);
+    });
+
+    it('throws NOT_FOUND for unknown code', () => {
+      const store = make();
+      throwsCode(() => store.setEvent('NOPE-123', { name: null, game: null, theme: null, banner: null }), 'NOT_FOUND');
+    });
+  });
+
+  describe('hostAccess', () => {
+    it('returns hostToken and participant name when host participates', () => {
+      const store = make();
+      const r = room(store, { participate: true, names: ['Bob'] });
+      const access = store.hostAccess(r.c);
+      assert.equal(access.hostToken, r.hostToken);
+      assert.equal(access.name, 'Host');
+    });
+
+    it('returns hostToken and null name when host opts out', () => {
+      const store = make();
+      const r = room(store, { participate: false, names: ['Bob', 'Cy', 'Di'] });
+      const access = store.hostAccess(r.c);
+      assert.equal(access.hostToken, r.hostToken);
+      assert.equal(access.name, null);
+    });
+
+    it('throws NOT_FOUND for unknown code', () => {
+      const store = make();
+      throwsCode(() => store.hostAccess('NOPE-123'), 'NOT_FOUND');
+    });
+  });
+
+  describe('summaries', () => {
+    it('returns counts only, never names or tokens', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      const s1 = store.summaries();
+      assert.equal(s1.length, 1);
+      assert.equal(s1[0].code, r.c);
+      assert.equal(s1[0].state, 'waiting');
+      assert.equal(s1[0].participants, 3);
+      assert.equal(s1[0].gifts, 0);
+      assert.equal(s1[0].opened, 0);
+      assert.equal(s1[0].claimed, 0);
+      assert.equal(s1[0].deadline, null);
+      assert.ok(s1[0].event);
+      const json = JSON.stringify(s1);
+      assert.ok(!json.includes('Host'));
+      assert.ok(!json.includes('Bob'));
+      assert.ok(!json.includes('Cy'));
+      assert.ok(!json.includes('tok'));
+    });
+
+    it('counts at each stage: waiting, drawn with some gifts, opened with some unwrapped, delivered with some claimed', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      let s = store.summaries()[0];
+      assert.equal(s.state, 'waiting');
+      assert.equal(s.participants, 3);
+      assert.equal(s.gifts, 0);
+      assert.equal(s.opened, 0);
+      assert.equal(s.claimed, 0);
+      toStage(store, r, 'drawn');
+      store.writeGift(r.c, r.guests[0].token, 'gift 1');
+      s = store.summaries()[0];
+      assert.equal(s.state, 'drawn');
+      assert.equal(s.gifts, 1);
+      assert.equal(s.opened, 0);
+      store.writeGift(r.c, r.guests[1].token, 'gift 2');
+      store.writeGift(r.c, r.hostToken, 'gift 3');
+      toStage(store, r, 'opened');
+      s = store.summaries()[0];
+      assert.equal(s.state, 'opened');
+      assert.equal(s.gifts, 3);
+      assert.equal(s.opened, 0);
+      const gifts = store.exportSession(r.c).gifts;
+      store.unwrapGift(r.c, r.hostToken, gifts[0].id);
+      s = store.summaries()[0];
+      assert.equal(s.opened, 1);
+      store.unwrapGift(r.c, r.hostToken, gifts[1].id);
+      store.unwrapGift(r.c, r.hostToken, gifts[2].id);
+      toStage(store, r, 'delivered');
+      s = store.summaries()[0];
+      assert.equal(s.state, 'delivered');
+      assert.equal(s.opened, 3);
+      assert.equal(s.claimed, 0);
+      store.claimGift(r.c, r.guests[0].token);
+      s = store.summaries()[0];
+      assert.equal(s.claimed, 1);
+    });
+
+    it('returns copies of event objects', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      const s = store.summaries()[0];
+      s.event.name = 'mutated';
+      const again = store.summaries()[0];
+      assert.notEqual(again.event.name, 'mutated');
+    });
+
+    it('returns empty array when no sessions', () => {
+      const store = make();
+      assert.deepEqual(store.summaries(), []);
+    });
+  });
+
+  describe('publicView', () => {
+    it('returns event copy and joinable true while waiting', () => {
+      const store = make();
+      const event = { name: 'Party', game: 'Secret Valentine', theme: 'classic', banner: 'tree.png' };
+      const { code } = store.createSession(hostInput({ participate: false, event }));
+      const view = store.publicView(code);
+      assert.deepEqual(view.event, event);
+      assert.equal(view.joinable, true);
+    });
+
+    it('joinable false after draw', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'drawn');
+      const view = store.publicView(r.c);
+      assert.equal(view.joinable, false);
+    });
+
+    it('joinable false in opened', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'opened');
+      const view = store.publicView(r.c);
+      assert.equal(view.joinable, false);
+    });
+
+    it('joinable false in delivered', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      toStage(store, r, 'delivered');
+      const view = store.publicView(r.c);
+      assert.equal(view.joinable, false);
+    });
+
+    it('returns a copy of event', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob'] });
+      const view = store.publicView(r.c);
+      view.event.name = 'mutated';
+      const again = store.publicView(r.c);
+      assert.notEqual(again.event.name, 'mutated');
+    });
+
+    it('throws NOT_FOUND for unknown code', () => {
+      const store = make();
+      throwsCode(() => store.publicView('NOPE-123'), 'NOT_FOUND');
     });
   });
 
@@ -1121,7 +1356,7 @@ describe('store', () => {
     it('exportSession returns the full state as copies, or null', () => {
       const store = make();
       assert.equal(store.exportSession('NOPE-123'), null);
-      const event = { name: 'Office party', theme: 'celebration', banner: 'party' };
+      const event = { name: 'Office party', game: null, theme: 'celebration', banner: 'party' };
       const created = store.createSession(hostInput({ event }));
       store.join(created.code, person('Bob', 'fact Bob'));
       store.join(created.code, person('Cy', 'fact Cy'));
@@ -1181,6 +1416,18 @@ describe('store', () => {
       fresh.deliver(r.c, r.hostToken);
       assert.equal(fresh.hostView(r.c).state, 'delivered');
       assert.deepEqual(fresh.matchFor(r.c, r.hostPid), store.matchFor(r.c, r.hostPid));
+    });
+
+    it('restoreSessions adds game: null for sessions without a game field', () => {
+      const store = make();
+      const r = room(store, { names: ['Bob', 'Cy'] });
+      const snap = store.exportSession(r.c);
+      delete snap.event.game;
+      const fresh = make();
+      fresh.restoreSessions([snap]);
+      const restored = fresh.eventOf(r.c);
+      assert.equal(restored.game, null);
+      assert.ok('game' in restored);
     });
   });
 

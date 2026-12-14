@@ -5,7 +5,7 @@ export const person = (name, funFact = '') => ({ name, nameKey: name.toLowerCase
 /** Parsed create input, as validate.parseCreateBody would produce it. */
 export const hostInput = ({ participate = true, name = 'Host', funFact = 'hf', event = {} } = {}) => ({
   participate,
-  event: { name: null, theme: null, banner: null, ...event },
+  event: { name: null, game: null, theme: null, banner: null, ...event },
   ...(participate ? person(name, funFact) : {}),
 });
 

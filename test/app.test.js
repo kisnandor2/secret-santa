@@ -54,7 +54,7 @@ describe('createApp', () => {
     const app1 = createApp({ PORT: 0, DB_PATH: dbPath, log: silentLog });
     const created = app1.store.createSession({
       participate: true,
-      event: { name: null, theme: null, banner: null },
+      event: { name: null, game: null, theme: null, banner: null },
       name: 'Host',
       nameKey: 'host',
       funFact: 'fact',

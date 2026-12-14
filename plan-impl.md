@@ -374,6 +374,14 @@ change is complete.
 | `close(code, token)` | host | any | Deletes the session. Emits `closed { reason: 'host' }`. | `FORBIDDEN`, `NOT_FOUND` |
 | `eventOf(code)` | (caller) | any | → `{ name, theme, banner }` | `NOT_FOUND` |
 | `stageOf(code)` | (caller) | any | → `{ state, deadline }`: what every member may know | `NOT_FOUND` |
+| `publicView(code)` | – | any | → `{ event, joinable }`, for the join page | `NOT_FOUND` |
+| `summaries()` | (overview) | – | → per live session: state, dates, event, counts | |
+| `hostAccess(code)` | (overview) | any | → `{ hostToken, name }` | `NOT_FOUND` |
+| `setEvent(code, event)` | (overview) | any | Replaces title, game name, theme, banner. Emits `event_changed`. | `NOT_FOUND` |
+| `end(code)` | (overview) | any | Like `close`, without a token. Emits `closed { reason: 'host' }`. | `NOT_FOUND` |
+| `remove(code)` | (overview) | any | Deletes without archiving. Emits `closed { reason: 'deleted' }`. | `NOT_FOUND` |
+
+The overview methods take no token: their routes answer the hosting addresses only.
 | `hostView(code)` | (caller) | any | → `{ state, expected, participants: [{ id, name, funFact, isHost, claimed }] }` (no tokens, no assignments) | `NOT_FOUND` |
 | `matchFor(code, participantId)` | (caller) | drawn+ | → `{ assignedName, assignedFunFact }` or `null` | `NOT_FOUND` |
 | `ownGift(code, participantId)` | (caller) | delivered | → `{ claimed, text }` or `null` | `NOT_FOUND` |
@@ -475,7 +483,7 @@ and I/O-free (D5, D10):
 | `closed` | Archive the session, then delete its live rows |
 
 Uses `node:sqlite` (`DatabaseSync`, built into Node 24, no new dependency),
-with schema version 4 (`PRAGMA user_version`): `sessions`, `participants`,
+with schema version 5 (`PRAGMA user_version`): `sessions`, `participants`,
 `gifts`, `gift_images` (live), plus `sessions_archive`, `participants_archive`,
 `gifts_archive`, `gift_images_archive` (closed sessions, kept forever).
 Participant rows have a `seq` column to preserve join order; the board order is
@@ -483,8 +491,8 @@ stored as JSON on the session row. A gift's `text` may be NULL (a photo-only
 gift). Photos live in their own table: gift rows are rewritten on every change,
 a photo row only on the `gift_written` event that changed it.
 
-Versions 2 (no deadline) and 3 (gift text required, no photos) are upgraded in
-place, in one transaction, by the steps in `UPGRADES`. Version 0 (the open-join
+Versions 2 (no deadline), 3 (gift text required, no photos) and 4 (no game
+name) are upgraded in place, in one transaction, by the steps in `UPGRADES`. Version 0 (the open-join
 build) and 1 (the invite-only build) have other layouts: a database with app
 tables and either of those versions is refused at startup, never migrated. The
 database folder is created if it is missing. Writes are synchronous and transactional (`BEGIN`/`COMMIT`/`ROLLBACK`),
@@ -652,10 +660,17 @@ All frames are UTF-8 JSON objects with a string `type` field.
 |---|---|---|---|
 | `POST` | `/api/sessions` | `{ participate?: boolean, name?, funFact?, eventName?, theme?, banner? }` | `201 { code, hostToken, participantId: string \| null }` |
 | `POST` | `/api/sessions/:code/join` | `{ name: string, funFact?: string }` | `201 { code, participantId, token }` (`code` comes back normalized) |
-| `GET`  | `/api/sessions/:code/result?token=...` | – | `200 { assignedName, assignedFunFact, text, sent }` or `404 NOT_FOUND` — see §6.8 |
+| `GET`  | `/api/sessions/:code/result?token=...` | – | `200 { event, assignedName, assignedFunFact, text, image, sent, sentImage }`, or `200 null` when there is nothing to find — see §6.8 |
 | `GET`  | `/api/capabilities` | – | `200 { canHost: boolean }` |
 | `GET`  | `/api/decorations` | – | `200 { themes, banners }` |
 | `GET`  | `/api/banners/:name` | – | `200` (image) or `404` |
+| `GET`  | `/api/sessions/:code/public` | – | `200 { event, joinable }`: the look before joining, nothing about people; `{ event: null, joinable: false }` for an unknown or ended session |
+| `GET`  | `/api/admin/sessions` | hosting address | `200 { live, ended }`: summaries with counts, never names or gifts |
+| `POST` | `/api/admin/sessions/:code/host` | hosting address | `200 { code, hostToken, name }`: open that session as its host |
+| `PUT`  | `/api/admin/sessions/:code/event` | hosting address, `{ eventName, gameName, theme, banner }` | `204`; everyone in it gets an `event` frame |
+| `POST` | `/api/admin/sessions/:code/end` | hosting address | `204`: ended and archived, like End session |
+| `DELETE` | `/api/admin/sessions/:code` | hosting address | `204`: gone for good, nothing archived |
+| `DELETE` | `/api/admin/archive/:archiveId` | hosting address | `204`, or `404`: an ended session gone for good |
 | `PUT`  | `/api/sessions/:code/gift-image` | raw PNG/JPEG/WebP ≤ 5 MB, `X-Santa-Token` | `204`; `413 IMAGE_TOO_LARGE`, `415 UNSUPPORTED_IMAGE` |
 | `DELETE` | `/api/sessions/:code/gift-image` | `X-Santa-Token` | `204`; `400 GIFT_EMPTY` if nothing would be left |
 | `GET`  | `/api/sessions/:code/gifts/:giftId/image` | `X-Santa-Token` | the photo; giver always, host once unwrapped, receiver once opened, else `403` |
@@ -693,6 +708,7 @@ Server → client:
   event: { name: string|null, theme: string|null, banner: string|null } }
 
 { type: 'stage', state: string, deadline: number|null }  // everyone
+{ type: 'event', event: { name, game, theme, banner } }  // everyone, when the overview changes it
 
 { type: 'participants_update', state: string, expected: number,
   participants: { id: string, name: string, funFact: string,

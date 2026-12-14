@@ -217,9 +217,10 @@ input::placeholder { color: rgba(251, 243, 228, 0.4); }
   background: linear-gradient(90deg, var(--ribbon-shade), var(--ribbon) 30%, var(--ribbon) 70%, var(--ribbon-shade));
   transition: opacity 0.4s ease;
 }
+/* opened, the match box stays a gift box: lid tipped back with its bow, the inside dark, like every opened gift */
 .reveal.is-open .gift { animation: none; }
-.reveal.is-open .gift-lid { transform: translate(-30px, -60px) rotate(-35deg); opacity: 0; }
-.reveal.is-open .gift-ribbon { opacity: 0; }
+.reveal.is-open .gift-lid { transform: translate(-8px, -18px) rotate(-14deg); }
+.reveal.is-open .gift-body { background: linear-gradient(180deg, var(--inside-1), var(--inside-2)); }
 @keyframes gift-wobble { 0%, 100% { transform: rotate(-2deg); } 50% { transform: rotate(2deg) translateY(-4px); } }
 .reveal-result {
   width: 100%; padding: 20px 16px; text-align: center;
@@ -255,6 +256,37 @@ input[type="datetime-local"] {
 .theme-row .field { flex: 1; }
 .theme-row .present { flex: none; margin-bottom: 2px; }
 .banner-preview { margin: 0; max-height: 140px; }
+
+/* Your part: what you got and what you gave, each in its own card, well apart */
+.my-part { gap: 32px; }
+.part-card {
+  display: flex; flex-direction: column; gap: 14px; padding: 22px 18px;
+  background: var(--surface); border: 1px solid rgba(255, 244, 224, 0.16); border-radius: var(--radius);
+}
+.part-card.received {
+  align-items: center; text-align: center;
+  background: var(--surface-2); border: 2px solid var(--gold); box-shadow: 0 0 0 4px rgba(242, 193, 78, 0.12);
+}
+.part-card .part-title { font-size: 1.35rem; }
+.part-card.given .part-title { color: var(--text); }
+.part-sub { margin: 0; color: var(--muted); font-size: 0.95rem; text-align: center; }
+/* an opened box tips its lid and bow upwards: room for them, clear of the heading */
+.part-card .present.big { margin-top: 34px; }
+.part-card .reveal { margin-top: 30px; }
+
+/* Sessions overview */
+.sessions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px; }
+.session-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 16px;
+  background: var(--surface); border: 1px solid rgba(255, 244, 224, 0.18); border-radius: var(--radius);
+}
+.session-card.ended { opacity: 0.85; }
+.session-head { display: flex; align-items: center; gap: 10px; }
+.session-title { flex: 1; font-size: 1.1rem; overflow-wrap: anywhere; }
+.session-meta { margin: 0; font-weight: 600; }
+.session-card .hint { margin: 0; }
+.session-actions > * { flex: 1 1 90px; }
+.edit-form { padding-top: 6px; border-top: 1px solid rgba(255, 244, 224, 0.12); }
 
 /* Deadline */
 .due { margin: 0; text-align: center; color: var(--muted); }
@@ -401,6 +433,6 @@ body:has(dialog[open]) { overflow: hidden; }
     transition: none !important;
     scroll-behavior: auto !important;
   }
-  .reveal.is-open .gift-lid { transform: none; opacity: 0; }
+  .reveal.is-open .gift-lid { transform: translate(-8px, -18px) rotate(-14deg); }
   .present.opened .lid { transform: translate(-4px, -10px) rotate(-12deg); }
 }

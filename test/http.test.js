@@ -175,6 +175,49 @@ describe('http', () => {
     await expectError(res, 400, 'INVALID_INPUT');
   });
 
+  it('GET /api/sessions/:code/public returns 200 with event and joinable true', async () => {
+    const created = await post('/api/sessions', createBody({ eventName: 'Test Event', theme: 'frost' }));
+    const { code } = await created.json();
+    const res = await fetch(`${base}/api/sessions/${code}/public`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body.event, { name: 'Test Event', game: null, theme: 'frost', banner: null });
+    assert.equal(body.joinable, true);
+  });
+
+  it('GET /api/sessions/:code/public returns joinable false after draw', async () => {
+    const created = await post('/api/sessions', createBody());
+    const { code, hostToken } = await created.json();
+    await post(`/api/sessions/${code}/join`, { name: 'Alice', funFact: 'fact1' });
+    await post(`/api/sessions/${code}/join`, { name: 'Bob', funFact: 'fact2' });
+    store.draw(code, hostToken, Date.now() + 86400000);
+    const res = await fetch(`${base}/api/sessions/${code}/public`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.joinable, false);
+  });
+
+  // an unknown or ended session is an ordinary answer, so a browser logs no error for it
+  it('GET /api/sessions/:code/public answers an unknown session with no event and not joinable', async () => {
+    const res = await fetch(`${base}/api/sessions/UNKNOWN-999/public`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { event: null, joinable: false });
+  });
+
+  it('GET /api/sessions/:code/public answers an ended session the same way', async () => {
+    const created = await post('/api/sessions', createBody());
+    const { code, hostToken } = await created.json();
+    store.close(code, hostToken);
+    const res = await fetch(`${base}/api/sessions/${code}/public`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { event: null, joinable: false });
+  });
+
+  it('GET /api/sessions/:code/public returns 400 for bad code shape', async () => {
+    const res = await fetch(`${base}/api/sessions/not-a-code/public`);
+    await expectError(res, 400, 'INVALID_INPUT');
+  });
+
   it('GET /api/sessions/:code/result returns archived gift', async () => {
     const res = await fetch(`${base}/api/sessions/TEST-123/result?token=valid-token`);
     assert.equal(res.status, 200);
@@ -182,12 +225,13 @@ describe('http', () => {
     assert.equal(body.text, 'Archived gift text');
   });
 
-  it('GET /api/sessions/:code/result returns 404 when none found', async () => {
+  it('GET /api/sessions/:code/result answers null when none found', async () => {
     const res = await fetch(`${base}/api/sessions/TEST-123/result?token=invalid-token`);
-    await expectError(res, 404, 'NOT_FOUND');
+    assert.equal(res.status, 200);
+    assert.equal(await res.json(), null);
   });
 
-  it('GET /api/sessions/:code/result returns 404 when persistence is null', async () => {
+  it('GET /api/sessions/:code/result answers null when persistence is null', async () => {
     const noPersistStore = createStore();
     const noPersistServer = http.createServer(createHttpApp({
       store: noPersistStore,
@@ -200,7 +244,8 @@ describe('http', () => {
     await new Promise((resolve) => noPersistServer.listen(0, '127.0.0.1', resolve));
     const noPersistBase = `http://127.0.0.1:${noPersistServer.address().port}`;
     const res = await fetch(`${noPersistBase}/api/sessions/TEST-123/result?token=valid-token`);
-    await expectError(res, 404, 'NOT_FOUND');
+    assert.equal(res.status, 200);
+    assert.equal(await res.json(), null);
     noPersistStore.dispose();
     await new Promise((resolve) => noPersistServer.close(resolve));
   });
@@ -318,6 +363,260 @@ describe('http - HOST_NOT_ALLOWED', () => {
     assert.equal(res.status, 403);
     const body = await res.json();
     assert.equal(body.error, 'HOST_NOT_ALLOWED');
+  });
+});
+
+describe('http - admin routes', () => {
+  describe('with allowed address', () => {
+    let server, base, store, persistence;
+
+    before(async () => {
+      store = createStore();
+      const deleted = new Set();
+      persistence = {
+        listArchived: () => [
+          { archiveId: 1, code: 'TEST-100', createdAt: 1000, closedAt: 2000, state: 'drawn', deadline: null,
+            event: { name: 'Old Event', game: null, theme: null, banner: null },
+            participants: 3, gifts: 3, opened: 0, claimed: 0 },
+        ],
+        deleteArchived: (archiveId) => {
+          if (deleted.has(archiveId) || archiveId !== 1) return false;
+          deleted.add(archiveId);
+          return true;
+        },
+        getArchivedResult: () => null,
+        getArchivedImage: () => null,
+      };
+      server = http.createServer(createHttpApp({
+        store,
+        publicDir,
+        log: silentLog,
+        banners,
+        persistence,
+        canHostFrom: () => true,
+      }));
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      base = `http://127.0.0.1:${server.address().port}`;
+    });
+
+    beforeEach(() => store.dispose());
+
+    after(async () => {
+      store.dispose();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    it('GET /api/admin/sessions returns live and ended sessions', async () => {
+      const created = await fetch(base + '/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createBody()),
+      });
+      const { code } = await created.json();
+      const res = await fetch(`${base}/api/admin/sessions`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.ok(Array.isArray(body.live));
+      assert.ok(Array.isArray(body.ended));
+      assert.equal(body.live.length, 1);
+      assert.equal(body.live[0].code, code);
+      assert.equal(body.ended.length, 1);
+      assert.equal(body.ended[0].archiveId, 1);
+    });
+
+    it('POST /api/admin/sessions/:code/host returns host token and name', async () => {
+      const created = await fetch(base + '/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createBody({ name: 'HostName' })),
+      });
+      const { code } = await created.json();
+      const res = await fetch(`${base}/api/admin/sessions/${code}/host`, { method: 'POST' });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(typeof body.hostToken, 'string');
+      assert.equal(body.name, 'HostName');
+    });
+
+    it('PUT /api/admin/sessions/:code/event updates store and returns 204', async () => {
+      const created = await fetch(base + '/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createBody()),
+      });
+      const { code } = await created.json();
+      const res = await fetch(`${base}/api/admin/sessions/${code}/event`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Updated Event', gameName: 'Updated Game', theme: 'cabin', banner: 'tree.png' }),
+      });
+      assert.equal(res.status, 204);
+      const event = store.eventOf(code);
+      assert.equal(event.name, 'Updated Event');
+      assert.equal(event.game, 'Updated Game');
+      assert.equal(event.theme, 'cabin');
+      assert.equal(event.banner, 'tree.png');
+    });
+
+    it('PUT /api/admin/sessions/:code/event returns 400 for UNKNOWN_BANNER', async () => {
+      const created = await fetch(base + '/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createBody()),
+      });
+      const { code } = await created.json();
+      const res = await fetch(`${base}/api/admin/sessions/${code}/event`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ banner: 'unknown.png' }),
+      });
+      assert.equal(res.status, 400);
+      const body = await res.json();
+      assert.equal(body.error, 'UNKNOWN_BANNER');
+    });
+
+    it('PUT /api/admin/sessions/:code/event returns 400 for INVALID_INPUT with 61-character event name', async () => {
+      const created = await fetch(base + '/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createBody()),
+      });
+      const { code } = await created.json();
+      const res = await fetch(`${base}/api/admin/sessions/${code}/event`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ eventName: 'x'.repeat(61) }),
+      });
+      assert.equal(res.status, 400);
+      const body = await res.json();
+      assert.equal(body.error, 'INVALID_INPUT');
+    });
+
+    it('POST /api/admin/sessions/:code/end removes session from live store', async () => {
+      const created = await fetch(base + '/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createBody()),
+      });
+      const { code } = await created.json();
+      assert.equal(store.size(), 1);
+      const res = await fetch(`${base}/api/admin/sessions/${code}/end`, { method: 'POST' });
+      assert.equal(res.status, 204);
+      assert.equal(store.size(), 0);
+    });
+
+    it('DELETE /api/admin/sessions/:code removes session from live store', async () => {
+      const created = await fetch(base + '/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createBody()),
+      });
+      const { code } = await created.json();
+      assert.equal(store.size(), 1);
+      const res = await fetch(`${base}/api/admin/sessions/${code}`, { method: 'DELETE' });
+      assert.equal(res.status, 204);
+      assert.equal(store.size(), 0);
+    });
+
+    it('DELETE /api/admin/archive/:archiveId returns 204 then 404', async () => {
+      const res1 = await fetch(`${base}/api/admin/archive/1`, { method: 'DELETE' });
+      assert.equal(res1.status, 204);
+      const res2 = await fetch(`${base}/api/admin/archive/1`, { method: 'DELETE' });
+      assert.equal(res2.status, 404);
+    });
+
+    it('DELETE /api/admin/archive/:archiveId returns 404 for non-numeric id', async () => {
+      const res = await fetch(`${base}/api/admin/archive/abc`, { method: 'DELETE' });
+      assert.equal(res.status, 404);
+    });
+
+    it('DELETE /api/admin/archive/:archiveId returns 404 for id over 15 digits', async () => {
+      const res = await fetch(`${base}/api/admin/archive/${'1'.repeat(16)}`, { method: 'DELETE' });
+      assert.equal(res.status, 404);
+    });
+
+    it('admin routes return 404 for unknown session codes', async () => {
+      const res1 = await fetch(`${base}/api/admin/sessions/UNKNOWN-999/host`, { method: 'POST' });
+      assert.equal(res1.status, 404);
+      const res2 = await fetch(`${base}/api/admin/sessions/UNKNOWN-999/event`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Test' }),
+      });
+      assert.equal(res2.status, 404);
+      const res3 = await fetch(`${base}/api/admin/sessions/UNKNOWN-999/end`, { method: 'POST' });
+      assert.equal(res3.status, 404);
+      const res4 = await fetch(`${base}/api/admin/sessions/UNKNOWN-999`, { method: 'DELETE' });
+      assert.equal(res4.status, 404);
+    });
+  });
+
+  describe('with refused address', () => {
+    let server, base, store;
+
+    before(async () => {
+      store = createStore();
+      server = http.createServer(createHttpApp({
+        store,
+        publicDir,
+        log: silentLog,
+        banners,
+        canHostFrom: () => false,
+      }));
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      base = `http://127.0.0.1:${server.address().port}`;
+    });
+
+    after(async () => {
+      store.dispose();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    it('GET /api/admin/sessions returns 403', async () => {
+      const res = await fetch(`${base}/api/admin/sessions`);
+      assert.equal(res.status, 403);
+      const body = await res.json();
+      assert.equal(body.error, 'HOST_NOT_ALLOWED');
+    });
+
+    it('POST /api/admin/sessions/:code/host returns 403', async () => {
+      const res = await fetch(`${base}/api/admin/sessions/TEST-123/host`, { method: 'POST' });
+      assert.equal(res.status, 403);
+      const body = await res.json();
+      assert.equal(body.error, 'HOST_NOT_ALLOWED');
+    });
+
+    it('PUT /api/admin/sessions/:code/event returns 403', async () => {
+      const res = await fetch(`${base}/api/admin/sessions/TEST-123/event`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ eventName: 'Test' }),
+      });
+      assert.equal(res.status, 403);
+      const body = await res.json();
+      assert.equal(body.error, 'HOST_NOT_ALLOWED');
+    });
+
+    it('POST /api/admin/sessions/:code/end returns 403', async () => {
+      const res = await fetch(`${base}/api/admin/sessions/TEST-123/end`, { method: 'POST' });
+      assert.equal(res.status, 403);
+      const body = await res.json();
+      assert.equal(body.error, 'HOST_NOT_ALLOWED');
+    });
+
+    it('DELETE /api/admin/sessions/:code returns 403', async () => {
+      const res = await fetch(`${base}/api/admin/sessions/TEST-123`, { method: 'DELETE' });
+      assert.equal(res.status, 403);
+      const body = await res.json();
+      assert.equal(body.error, 'HOST_NOT_ALLOWED');
+    });
+
+    it('DELETE /api/admin/archive/:archiveId returns 403', async () => {
+      const res = await fetch(`${base}/api/admin/archive/1`, { method: 'DELETE' });
+      assert.equal(res.status, 403);
+      const body = await res.json();
+      assert.equal(body.error, 'HOST_NOT_ALLOWED');
+    });
   });
 });
 

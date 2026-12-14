@@ -4,6 +4,8 @@ import { createReveal } from './reveal.js';
 import { giftBox } from './presents.js';
 
 const GIFT_MAX = 800; // the server's limit, in characters
+export const DEFAULT_GAME = 'Secret Gifter';
+export const gameOf = (event) => event?.game ?? DEFAULT_GAME;
 
 function field(id, label, control, hint) {
   return el('div', { class: 'field' },
@@ -43,7 +45,7 @@ const bannerUrl = (name) => `/api/banners/${encodeURIComponent(name)}`;
 function logo(sub, event = null) {
   return el('header', { class: 'brand' },
     event?.banner ? el('img', { class: 'banner', src: bannerUrl(event.banner), alt: '' }) : null,
-    el('h1', {}, event?.name ?? 'Secret Santa'),
+    el('h1', {}, event?.name ?? gameOf(event)),
     sub ? el('p', { class: 'sub' }, sub) : null,
   );
 }
@@ -74,7 +76,7 @@ function dueLine({ deadline, now, sentGift }) {
 }
 
 // canHost: true shows "I am the HOST"; false or null (not known yet) leaves only joining.
-export function renderLanding({ remembered, canHost, onHost, onParticipant, onContinue, onFresh }) {
+export function renderLanding({ remembered, canHost, onHost, onSessions, onParticipant, onContinue, onFresh }) {
   return el('section', { class: 'view view-landing' },
     logo('Draw names, keep it secret, share the joy.'),
     remembered
@@ -88,6 +90,7 @@ export function renderLanding({ remembered, canHost, onHost, onParticipant, onCo
     el('div', { class: 'stack' },
       canHost ? el('button', { type: 'button', class: 'btn primary big', onclick: onHost }, 'I am the HOST') : null,
       el('button', { type: 'button', class: `btn ${canHost ? 'secondary' : 'primary'} big`, onclick: onParticipant }, 'I am a PARTICIPANT'),
+      canHost ? el('button', { type: 'button', class: 'btn ghost', onclick: onSessions }, 'All sessions') : null,
     ),
   );
 }
@@ -101,6 +104,9 @@ const select = (id, options) => el('select', { id }, options.map(([value, label]
  */
 export function renderHostCreate({ decorations, previewTheme, onThemePreview, onCreate, onBack }) {
   const eventName = el('input', { id: 'hc-event', type: 'text', maxlength: '60', autocomplete: 'off', placeholder: 'Office party' });
+  const gameName = el('input', { id: 'hc-game', type: 'text', maxlength: '40', autocomplete: 'off', placeholder: DEFAULT_GAME });
+  const factHint = el('p', { class: 'hint' }, `Optional. Your ${DEFAULT_GAME} will see it.`);
+  gameName.addEventListener('input', () => { factHint.textContent = `Optional. Your ${gameName.value.trim() || DEFAULT_GAME} will see it.`; });
   const theme = select('hc-theme', [['', 'No theme'], ...(decorations?.themes ?? []).map((t) => [t.id, t.label])]);
   theme.value = previewTheme ?? '';
   theme.addEventListener('change', () => onThemePreview(theme.value || null));
@@ -116,7 +122,7 @@ export function renderHostCreate({ decorations, previewTheme, onThemePreview, on
   const skip = el('input', { id: 'hc-skip', type: 'checkbox' });
   const fields = el('div', { class: 'stack' },
     field('hc-name', 'Your name', name),
-    field('hc-fact', 'A fun fact about you', fact, 'Optional. Your Secret Santa will see it.'),
+    el('div', { class: 'field' }, el('label', { for: 'hc-fact' }, 'A fun fact about you'), fact, factHint),
   );
   skip.addEventListener('change', () => {
     fields.hidden = skip.checked;
@@ -126,6 +132,7 @@ export function renderHostCreate({ decorations, previewTheme, onThemePreview, on
   const submit = el('button', { type: 'submit', class: 'btn primary big' }, 'Create session');
   const form = el('form', { class: 'stack', novalidate: '' },
     field('hc-event', 'Event name', eventName, 'Optional. Shown at the top for everyone.'),
+    field('hc-game', 'What the game is called', gameName, `Optional. ${DEFAULT_GAME} unless you name it, e.g. Secret Valentine.`),
     decorations?.themes.length
       ? el('div', { class: 'theme-row' }, field('hc-theme', 'Theme', theme), giftBox({ label: 'How the gift boxes look with this theme' }))
       : null,
@@ -135,7 +142,7 @@ export function renderHostCreate({ decorations, previewTheme, onThemePreview, on
     err, submit,
   );
   wireSubmit(form, submit, err, async () => {
-    const event = { eventName: eventName.value, theme: theme.value, banner: banner.value };
+    const event = { eventName: eventName.value, gameName: gameName.value, theme: theme.value, banner: banner.value };
     if (skip.checked) return onCreate({ participate: false, ...event });
     if (!name.value.trim()) throw new Error('Please enter your name.');
     return onCreate({ participate: true, name: name.value, funFact: fact.value, ...event });
@@ -147,20 +154,30 @@ export function renderHostCreate({ decorations, previewTheme, onThemePreview, on
   );
 }
 
-export function renderJoin({ code, onJoin, onBack }) {
+/**
+ * The join form keeps what is typed in `draft` (via onDraft), so it can be drawn again when the session's look
+ * arrives. `event` is that look once known: the code from a link, or one typed in, is looked up on change.
+ */
+export function renderJoin({ draft, event, onDraft, onCodeChange, onJoin, onBack }) {
   const codeIn = el('input', {
     id: 'jn-code', type: 'text', maxlength: '14', autocomplete: 'off', autocapitalize: 'characters',
     spellcheck: 'false', required: '', placeholder: 'FROSTY-427',
   });
-  codeIn.value = code || '';
   const name = el('input', { id: 'jn-name', type: 'text', maxlength: '40', autocomplete: 'off', required: '' });
   const fact = el('textarea', { id: 'jn-fact', maxlength: '200', rows: '3' });
+  codeIn.value = draft.code;
+  name.value = draft.name;
+  fact.value = draft.fact;
+  codeIn.addEventListener('input', () => onDraft({ code: codeIn.value }));
+  codeIn.addEventListener('change', () => onCodeChange(codeIn.value.trim()));
+  name.addEventListener('input', () => onDraft({ name: name.value }));
+  fact.addEventListener('input', () => onDraft({ fact: fact.value }));
   const err = errorBox();
   const submit = el('button', { type: 'submit', class: 'btn primary big' }, 'Join');
   const form = el('form', { class: 'stack', novalidate: '' },
     field('jn-code', 'Session code', codeIn),
     field('jn-name', 'Your name', name),
-    field('jn-fact', 'A fun fact about you', fact, 'Optional. Your Secret Santa will see it.'),
+    field('jn-fact', 'A fun fact about you', fact, `Optional. Your ${gameOf(event)} will see it.`),
     err, submit,
   );
   wireSubmit(form, submit, err, async () => {
@@ -169,7 +186,7 @@ export function renderJoin({ code, onJoin, onBack }) {
     return onJoin(codeIn.value.trim(), { name: name.value, funFact: fact.value });
   });
   return el('section', { class: 'view view-join' },
-    logo('Join a session'),
+    logo('Join a session', event),
     form,
     el('button', { type: 'button', class: 'btn link', onclick: onBack }, 'Back'),
   );
@@ -248,12 +265,21 @@ function photoControls({ sentGift, pending, photoUrl, onPhoto, onRemovePhoto }) 
   return el('div', { class: 'stack photo-part' }, parts);
 }
 
+// the gift you got, in its own card: kept well apart from the giving side
+function receivedCard({ gift, game, label, arriving = false, disabled = false, onOpen }) {
+  return el('section', { class: `part-card received own-gift${arriving ? ' arrive' : ''}` },
+    el('h2', { class: 'part-title' }, gift.claimed === false ? 'A gift is waiting for you' : 'Your gift'),
+    el('p', { class: 'part-sub' }, `From your ${game}`),
+    giftBox({ big: true, opened: gift.claimed !== false, label, disabled, onOpen }),
+    el('p', { class: 'hint' }, gift.claimed === false ? 'Tap it to open it.' : 'Tap it to read it again.'));
+}
+
 function renderMyPart({
-  state, deadline, now, match, matchOpened, animateMatch, onMatchOpened, sentGift, draft, pending, onDraft, onSave,
+  state, game, deadline, now, match, matchOpened, animateMatch, onMatchOpened, sentGift, draft, pending, onDraft, onSave,
   photoUrl, onPhoto, onRemovePhoto, ownGift, arriving, onClaim, onRead,
 }) {
   if (!match) return el('p', { class: 'hint center', role: 'status' }, 'Waiting for your match…');
-  const reveal = createReveal({ ...match, onOpen: onMatchOpened });
+  const reveal = createReveal({ ...match, game, onOpen: onMatchOpened });
   if (matchOpened) reveal.open(animateMatch);
   const parts = [reveal.node];
 
@@ -290,24 +316,20 @@ function renderMyPart({
     });
     parts.push(form);
   } else if (sentGift !== null) {
-    parts.push(el('section', { class: 'stack' },
-      el('h2', { class: 'part-title' }, `The gift you gave ${match.assignedName}`),
-      giftPaper(sentGift, photoUrl)));
+    parts.push(el('p', { class: 'part-sub' }, `The gift you gave ${match.assignedName}`), giftPaper(sentGift, photoUrl));
   }
 
+  const cards = [];
   if (state === 'delivered' && ownGift) {
-    parts.unshift(el('section', { class: `own-gift stack center${arriving ? ' arrive' : ''}` },
-      el('h2', { class: 'part-title' }, ownGift.claimed ? 'Your gift' : 'A gift is waiting for you'),
-      giftBox({
-        big: true,
-        opened: ownGift.claimed,
-        label: ownGift.claimed ? 'Your gift. Activate to read it again.' : 'Your gift. Activate to open it.',
-        disabled: pending === 'claim_gift',
-        onOpen: ownGift.claimed ? () => onRead(ownGift) : onClaim,
-      }),
-      el('p', { class: 'hint' }, ownGift.claimed ? 'Tap it to read it again.' : 'Tap it to open it.')));
+    cards.push(receivedCard({
+      gift: ownGift, game, arriving, disabled: pending === 'claim_gift',
+      label: ownGift.claimed ? 'Your gift. Activate to read it again.' : 'Your gift. Activate to open it.',
+      onOpen: ownGift.claimed ? () => onRead(ownGift) : onClaim,
+    }));
   }
-  return el('div', { class: 'stack my-part' }, parts);
+  cards.push(el('section', { class: 'part-card given' },
+    el('h2', { class: 'part-title' }, state === 'drawn' ? 'Your match' : 'What you gave'), ...parts));
+  return el('div', { class: 'stack my-part' }, cards);
 }
 
 const STAGE_LINES = Object.freeze({
@@ -320,7 +342,7 @@ const STAGE_LINES = Object.freeze({
 export function renderParticipant({ state, event, myPart, onRead }) {
   return el('section', { class: 'view view-participant' },
     logo(STAGE_LINES[state], event),
-    renderMyPart({ ...myPart, state, onRead }),
+    renderMyPart({ ...myPart, state, game: gameOf(event), onRead }),
   );
 }
 
@@ -392,7 +414,7 @@ export function renderHostRoom({
     mine = revealedByHost
       ? el('section', { class: 'stack host-part' },
         el('h2', { class: 'part-title' }, 'Your part'),
-        renderMyPart({ ...myPart, state, onRead }),
+        renderMyPart({ ...myPart, state, game: gameOf(event), onRead }),
         el('button', { type: 'button', class: 'btn ghost', onclick: onHideHost }, 'Hide'))
       : el('button', { type: 'button', class: 'btn secondary', onclick: onRevealHost }, 'Reveal my match');
   }
@@ -424,25 +446,123 @@ export function renderHostRoom({
 
 /** A closed session, looked up by the person's own token: their match, and both gifts when there are any. */
 export function renderArchivedResult({ message, result, boxOpened, onOpened, onRead, photoUrl, onBack }) {
-  const r = createReveal({ assignedName: result.assignedName, assignedFunFact: result.assignedFunFact, onOpen: onOpened });
+  const game = gameOf(result.event);
+  const r = createReveal({ assignedName: result.assignedName, assignedFunFact: result.assignedFunFact, game, onOpen: onOpened });
   if (boxOpened) r.open(false);
   const received = { text: result.text, image: result.image ? 'archive:received' : null };
   const sent = { text: result.sent, image: result.sentImage ? 'archive:sent' : null };
   return el('section', { class: 'view view-reveal' },
-    logo(),
+    logo(null, result.event),
     el('p', { class: 'ended-msg', role: 'status' }, message),
-    r.node,
-    received.text || received.image
-      ? el('section', { class: 'own-gift stack center' },
-        el('h2', { class: 'part-title' }, 'Your gift'),
-        giftBox({ big: true, opened: true, label: 'Your gift. Activate to read it.', onOpen: () => onRead(received) }))
-      : null,
-    sent.text || sent.image
-      ? el('section', { class: 'stack' },
-        el('h2', { class: 'part-title' }, `The gift you gave ${result.assignedName}`),
-        giftPaper(sent, photoUrl))
-      : null,
+    el('div', { class: 'stack my-part' },
+      received.text || received.image
+        ? receivedCard({ gift: received, game, label: 'Your gift. Activate to read it.', onOpen: () => onRead(received) })
+        : null,
+      el('section', { class: 'part-card given' },
+        el('h2', { class: 'part-title' }, 'What you gave'),
+        r.node,
+        sent.text || sent.image ? el('p', { class: 'part-sub' }, `The gift you gave ${result.assignedName}`) : null,
+        sent.text || sent.image ? giftPaper(sent, photoUrl) : null)),
     el('button', { type: 'button', class: 'btn link', onclick: onBack }, 'Back to start'),
+  );
+}
+
+const STATE_LABELS = Object.freeze({
+  waiting: 'Joining', drawn: 'Writing gifts', opened: 'Opening presents', delivered: 'Delivered',
+});
+const DAY_FORMAT = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+
+// the numbers that matter at each stage; never names or gifts
+function sessionCounts(x) {
+  const people = `${x.participants} ${x.participants === 1 ? 'person' : 'people'}`;
+  if (x.state === 'waiting') return `${people} joined`;
+  if (x.state === 'drawn') return `${people} · ${x.gifts} of ${x.participants} gifts in`;
+  if (x.state === 'opened') return `${people} · ${x.opened} of ${x.gifts} gifts unwrapped`;
+  return `${people} · ${x.claimed} of ${x.participants} gifts opened`;
+}
+
+function editForm({ session, decorations, onSave, onCancel }) {
+  const eventName = el('input', { id: `ed-event-${session.code}`, type: 'text', maxlength: '60', autocomplete: 'off', placeholder: 'Office party' });
+  eventName.value = session.event.name ?? '';
+  const gameName = el('input', { id: `ed-game-${session.code}`, type: 'text', maxlength: '40', autocomplete: 'off', placeholder: DEFAULT_GAME });
+  gameName.value = session.event.game ?? '';
+  const theme = select(`ed-theme-${session.code}`, [['', 'No theme'], ...(decorations?.themes ?? []).map((t) => [t.id, t.label])]);
+  theme.value = session.event.theme ?? '';
+  const banner = select(`ed-banner-${session.code}`, [['', 'No banner'], ...(decorations?.banners ?? []).map((b) => [b, b])]);
+  banner.value = session.event.banner ?? '';
+  const err = errorBox();
+  const save = el('button', { type: 'submit', class: 'btn primary' }, 'Save');
+  const form = el('form', { class: 'stack edit-form', novalidate: '' },
+    field(eventName.id, 'Event name', eventName),
+    field(gameName.id, 'What the game is called', gameName),
+    decorations?.themes.length ? field(theme.id, 'Theme', theme) : null,
+    decorations?.banners.length ? field(banner.id, 'Banner', banner) : null,
+    err,
+    el('div', { class: 'row' }, el('button', { type: 'button', class: 'btn ghost', onclick: onCancel }, 'Cancel'), save));
+  wireSubmit(form, save, err, () => onSave({
+    eventName: eventName.value, gameName: gameName.value, theme: theme.value, banner: banner.value,
+  }));
+  return form;
+}
+
+function sessionCard({ session, ended, editing, decorations, onOpen, onEdit, onSaveEdit, onCancelEdit, onEnd, onDelete }) {
+  const title = session.event.name ?? gameOf(session.event);
+  const status = ended ? 'Ended' : STATE_LABELS[session.state];
+  const dates = ended
+    ? `Created ${DAY_FORMAT.format(session.createdAt)} · ended ${DAY_FORMAT.format(session.closedAt)}`
+    : `Created ${DAY_FORMAT.format(session.createdAt)}${session.deadline ? ` · gifts due ${formatWhen(session.deadline)}` : ''}`;
+  const buttons = ended
+    ? [el('button', { type: 'button', class: 'btn danger', onclick: onDelete }, 'Delete')]
+    : [
+      el('button', { type: 'button', class: 'btn primary', onclick: onOpen }, 'Open'),
+      el('button', { type: 'button', class: 'btn secondary', onclick: onEdit }, 'Edit'),
+      el('button', { type: 'button', class: 'btn ghost', onclick: onEnd }, 'End'),
+      el('button', { type: 'button', class: 'btn danger', onclick: onDelete }, 'Delete'),
+    ];
+  return el('li', { class: `session-card${ended ? ' ended' : ''}`, dataset: { code: session.code } },
+    el('div', { class: 'session-head' },
+      el('strong', { class: 'session-title' }, title),
+      el('span', { class: `chip${ended ? '' : ' done'}` }, status)),
+    el('p', { class: 'session-meta' }, `${session.code} · ${sessionCounts(session)}`),
+    el('p', { class: 'hint' }, dates),
+    editing
+      ? editForm({ session, decorations, onSave: onSaveEdit, onCancel: onCancelEdit })
+      : el('div', { class: 'row session-actions' }, buttons));
+}
+
+/**
+ * Every session on this server, for the hosting addresses: live ones first, then ended ones.
+ * list: { live, ended } or null while loading; `error` when it could not be loaded.
+ */
+export function renderSessions({ list, error, editing, decorations, onRefresh, onBack, actions }) {
+  const live = list?.live ?? [];
+  const ended = list?.ended ?? [];
+  const card = (session, isEnded) => sessionCard({
+    session, ended: isEnded, decorations, editing: !isEnded && editing === session.code,
+    onOpen: () => actions.open(session),
+    onEdit: () => actions.edit(session),
+    onSaveEdit: (body) => actions.saveEdit(session, body),
+    onCancelEdit: actions.cancelEdit,
+    onEnd: () => actions.end(session),
+    onDelete: () => (isEnded ? actions.deleteEnded(session) : actions.deleteLive(session)),
+  });
+  let body;
+  if (error) body = el('p', { class: 'form-error', role: 'alert' }, error);
+  else if (!list) body = el('p', { class: 'waiting', role: 'status' }, 'Loading sessions…');
+  else if (!live.length && !ended.length) body = el('p', { class: 'hint center' }, 'No sessions yet.');
+  else {
+    body = el('div', { class: 'stack' },
+      live.length ? el('h2', { class: 'part-title' }, 'Live') : null,
+      live.length ? el('ul', { class: 'sessions' }, live.map((x) => card(x, false))) : null,
+      ended.length ? el('h2', { class: 'part-title' }, 'Ended') : null,
+      ended.length ? el('ul', { class: 'sessions' }, ended.map((x) => card(x, true))) : null);
+  }
+  return el('section', { class: 'view view-sessions' },
+    logo('All sessions on this server'),
+    body,
+    el('div', { class: 'row' },
+      el('button', { type: 'button', class: 'btn ghost', onclick: onRefresh }, 'Refresh'),
+      el('button', { type: 'button', class: 'btn link', onclick: onBack }, 'Back')),
   );
 }
 

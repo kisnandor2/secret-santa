@@ -250,6 +250,14 @@ export function createHub({ store, heartbeatMs, authTimeoutMs, log, now = Date.n
       case 'deadline_changed':
         return broadcastStage(event.code);
 
+      case 'event_changed': {
+        if (!room) return;
+        let frame;
+        try { frame = { type: 'event', event: store.eventOf(event.code) }; } catch { return; } // session already gone
+        for (const ws of allSockets(room)) send(ws, frame);
+        return;
+      }
+
       case 'delivered': {
         if (!room) return;
         broadcastStage(event.code);

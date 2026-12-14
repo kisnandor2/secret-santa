@@ -133,7 +133,7 @@ async function revealHost(host) {
   const { page } = host;
   const nameEl = page.locator('.view-host .reveal-name');
   assert.equal(await nameEl.count(), 0, 'match not in DOM before reveal');
-  assert.equal(await page.getByText('You are the Secret Santa for').count(), 0);
+  assert.equal(await page.getByText('You are the Secret Gifter for').count(), 0);
   await page.getByRole('button', { name: 'Reveal my match' }).click();
   await nameEl.waitFor({ state: 'visible' });
   return nameEl.textContent();
@@ -447,6 +447,92 @@ test('the banner picker shows the chosen banner', { timeout: 30000 }, async () =
     await withBanners.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('the game name, the join page look, and the sessions overview: open, edit live, end, delete', { timeout: 120000 }, async () => {
+  const host = await newPerson('host');
+  const people = [await newPerson('p1'), await newPerson('p2'), await newPerson('p3')];
+  const { page } = host;
+  await page.goto(server.base + '/');
+  await page.getByRole('button', { name: 'I am the HOST' }).click();
+  await page.locator('#hc-event').fill('Team hearts');
+  await page.locator('#hc-game').fill('Secret Valentine');
+  await page.locator('#hc-theme').selectOption('frost');
+  await page.locator('#hc-skip').check();
+  await page.getByRole('button', { name: 'Create session' }).click();
+  const code = (await page.locator('.view-host .code').textContent()).trim();
+
+  // the link alone is enough to show the session's look, before joining
+  const first = people[0].page;
+  await first.goto(`${server.base}/?s=${encodeURIComponent(code)}`);
+  await first.locator('.view-join h1').getByText('Team hearts').waitFor();
+  assert.equal(await first.evaluate(() => document.documentElement.dataset.theme), 'frost');
+  await first.getByText('Optional. Your Secret Valentine will see it.').waitFor();
+  for (let i = 0; i < 3; i++) await join(people[i], code, ['Ann', 'Ben', 'Cy'][i], `fact ${i}`);
+  await hostDraw(host, 3);
+  await openMatch(people[0]);
+  assert.match(await first.locator('.reveal-label').textContent(), /^You are the Secret Valentine for$/);
+
+  // the overview, in another tab of the hosting browser
+  const overview = await host.context.newPage();
+  overview.setDefaultTimeout(8000);
+  overview.on('pageerror', (e) => host.errors.push(`[overview] pageerror: ${e.message}`));
+  await overview.goto(server.base + '/');
+  await overview.getByRole('button', { name: 'All sessions' }).click();
+  const card = overview.locator(`.session-card[data-code="${code}"]`);
+  await card.getByText('Writing gifts').waitFor();
+  await card.getByText(`${code} · 3 people · 0 of 3 gifts in`).waitFor();
+
+  await card.getByRole('button', { name: 'Edit' }).click();
+  await card.locator('[id^="ed-event-"]').fill('Team hearts 2026');
+  await card.locator('[id^="ed-theme-"]').selectOption('cabin');
+  await card.getByRole('button', { name: 'Save' }).click();
+  await card.getByText('Team hearts 2026').waitFor();
+  // everyone in the session sees it at once
+  await people[1].page.locator('h1').getByText('Team hearts 2026').waitFor();
+  await people[1].page.waitForFunction(() => document.documentElement.dataset.theme === 'cabin');
+
+  // opening from the overview is opening as host
+  await card.getByRole('button', { name: 'Open' }).click();
+  await overview.locator('.view-host .code').getByText(code).waitFor();
+  await overview.getByText('Draw complete').waitFor();
+
+  await overview.getByRole('button', { name: 'End session' }).click();
+  await openDialog(overview).getByRole('button', { name: 'End session', exact: true }).click();
+  await people[2].page.getByText('The host ended the session.').waitFor();
+  await overview.getByRole('button', { name: 'Back to start' }).click();
+  await overview.getByRole('button', { name: 'All sessions' }).click();
+  const ended = overview.locator(`.session-card.ended[data-code="${code}"]`);
+  await ended.locator('.chip').getByText('Ended', { exact: true }).waitFor();
+  await ended.getByRole('button', { name: 'Delete' }).click();
+  await openDialog(overview).getByRole('button', { name: 'Delete for good' }).click();
+  await ended.waitFor({ state: 'detached' });
+
+  // deleted for good: nothing is left to look up
+  await people[0].page.reload();
+  await people[0].page.getByText('Session ended or not found.').waitFor();
+  assert.equal(await people[0].page.locator('.view-reveal').count(), 0);
+
+  await assertClean([host, ...people]);
+});
+
+test('a live session deleted from the overview disconnects everyone with nothing left behind', { timeout: 60000 }, async () => {
+  const host = await newPerson('host');
+  const people = [await newPerson('p1'), await newPerson('p2')];
+  const code = await hostCreate(host, { name: 'Hosty' });
+  await join(people[0], code, 'Alice', 'a');
+  await join(people[1], code, 'Bob', 'b');
+  await hostDraw(host, 3);
+  const overview = await host.context.newPage();
+  overview.setDefaultTimeout(8000);
+  await overview.goto(server.base + '/');
+  await overview.getByRole('button', { name: 'All sessions' }).click();
+  const card = overview.locator(`.session-card[data-code="${code}"]`);
+  await card.getByRole('button', { name: 'Delete' }).click();
+  await openDialog(overview).getByRole('button', { name: 'Delete for good' }).click();
+  await card.waitFor({ state: 'detached' });
+  for (const p of [host, ...people]) await p.page.getByText('The host deleted this session.').waitFor();
+  await assertClean([host, ...people]);
 });
 
 test('non-participating host: no reveal button, nobody draws the host', { timeout: 30000 }, async () => {

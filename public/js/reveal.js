@@ -17,11 +17,11 @@ export function fireConfetti() {
  * Gift box. Starts closed; click/tap/Enter opens it and shows the result.
  * Returns { node, open(), cover() }.
  */
-export function createReveal({ assignedName, assignedFunFact, onOpen } = {}) {
+export function createReveal({ assignedName, assignedFunFact, onOpen, game = 'Secret Gifter' } = {}) {
   let isOpen = false;
   const prompt = el('p', { class: 'reveal-prompt' }, 'Tap the gift to open it');
   const result = el('div', { class: 'reveal-result', hidden: '' },
-    el('p', { class: 'reveal-label' }, 'You are the Secret Santa for'),
+    el('p', { class: 'reveal-label' }, `You are the ${game} for`),
     el('p', { class: 'reveal-name' }, assignedName),
     assignedFunFact
       ? el('p', { class: 'reveal-fact' }, 'Fun fact: ', assignedFunFact)

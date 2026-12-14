@@ -109,3 +109,39 @@ export async function fetchPhoto(code, token, { giftId = null, archive = null })
     return null;
   }
 }
+
+// The look of a session before joining: { event, joinable }, or null when there is no such session.
+export async function getPublicSession(code) {
+  try {
+    const res = await fetch(`${sessionPath(code)}/public`);
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+// the sessions overview; the server only answers the hosting addresses
+async function adminRequest(method, path, body = undefined) {
+  let res;
+  try {
+    res = await fetch(`/api/admin${path}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error("Can't reach the server. Check your connection and try again.");
+  }
+  let data = null;
+  try { data = await res.json(); } catch { /* 204, or a non-JSON body */ }
+  if (!res.ok) throw new Error(data?.message || `Something went wrong (${res.status}).`);
+  return data;
+}
+
+const adminPath = (code) => `/sessions/${encodeURIComponent(code)}`;
+export const listSessions = () => adminRequest('GET', '/sessions');
+export const hostAccess = (code) => adminRequest('POST', `${adminPath(code)}/host`);
+export const setSessionEvent = (code, body) => adminRequest('PUT', `${adminPath(code)}/event`, body);
+export const endSession = (code) => adminRequest('POST', `${adminPath(code)}/end`);
+export const deleteSession = (code) => adminRequest('DELETE', adminPath(code));
+export const deleteEndedSession = (archiveId) => adminRequest('DELETE', `/archive/${archiveId}`);

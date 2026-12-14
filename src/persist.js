@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { tokenEquals } from './codes.js';
 
 // 0 was the open-join build and 1 the invite-only build: other layouts, refused rather than migrated
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 // version -> the statements that lift it one step; applied in order, in one transaction
 const UPGRADES = Object.freeze({
@@ -23,6 +23,7 @@ const UPGRADES = Object.freeze({
     DROP TABLE gifts_archive;
     ALTER TABLE gifts_archive_v4 RENAME TO gifts_archive;
   `,
+  4: 'ALTER TABLE sessions ADD COLUMN game_name TEXT; ALTER TABLE sessions_archive ADD COLUMN game_name TEXT;',
 });
 
 const SCHEMA = `
@@ -36,7 +37,8 @@ const SCHEMA = `
     theme TEXT,
     banner TEXT,
     board_order TEXT NOT NULL,
-    deadline INTEGER
+    deadline INTEGER,
+    game_name TEXT
   );
   CREATE TABLE IF NOT EXISTS participants (
     id TEXT PRIMARY KEY,
@@ -74,7 +76,8 @@ const SCHEMA = `
     banner TEXT,
     board_order TEXT NOT NULL,
     closed_at INTEGER NOT NULL,
-    deadline INTEGER
+    deadline INTEGER,
+    game_name TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_sessions_archive_code ON sessions_archive(code);
   CREATE TABLE IF NOT EXISTS participants_archive (
@@ -149,8 +152,8 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
   }
 
   const upsertSession = db.prepare(`
-    INSERT INTO sessions (code, host_token, host_participant_id, created_at, state, event_name, theme, banner, board_order, deadline)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO sessions (code, host_token, host_participant_id, created_at, state, event_name, theme, banner, board_order, deadline, game_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(code) DO UPDATE SET
       host_token = excluded.host_token,
       host_participant_id = excluded.host_participant_id,
@@ -159,7 +162,8 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
       theme = excluded.theme,
       banner = excluded.banner,
       board_order = excluded.board_order,
-      deadline = excluded.deadline
+      deadline = excluded.deadline,
+      game_name = excluded.game_name
   `);
   const deleteParticipantsForCode = db.prepare('DELETE FROM participants WHERE code = ?');
   const deleteGiftsForCode = db.prepare('DELETE FROM gifts WHERE code = ?');
@@ -175,8 +179,8 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
   const selectGifts = db.prepare('SELECT * FROM gifts WHERE code = ?');
 
   const insertArchiveSession = db.prepare(`
-    INSERT INTO sessions_archive (code, host_token, host_participant_id, created_at, state, event_name, theme, banner, board_order, closed_at, deadline)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO sessions_archive (code, host_token, host_participant_id, created_at, state, event_name, theme, banner, board_order, closed_at, deadline, game_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertArchiveParticipant = db.prepare(`
     INSERT INTO participants_archive (archive_id, id, seq, token, name, name_key, fun_fact, is_host, assigned_to, claimed)
@@ -200,6 +204,20 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     INSERT INTO gift_images_archive (archive_id, giver_id, image_id, type, bytes) VALUES (?, ?, ?, ?, ?)
   `);
   const selectArchiveImage = db.prepare('SELECT * FROM gift_images_archive WHERE archive_id = ? AND giver_id = ?');
+  const selectArchiveSummaries = db.prepare(`
+    SELECT s.archive_id, s.code, s.created_at, s.closed_at, s.state, s.deadline, s.event_name, s.theme, s.banner, s.game_name,
+      (SELECT COUNT(*) FROM participants_archive p WHERE p.archive_id = s.archive_id) AS participants,
+      (SELECT COUNT(*) FROM gifts_archive g WHERE g.archive_id = s.archive_id) AS gifts,
+      (SELECT COUNT(*) FROM gifts_archive g WHERE g.archive_id = s.archive_id AND g.opened = 1) AS opened,
+      (SELECT COUNT(*) FROM participants_archive p WHERE p.archive_id = s.archive_id AND p.claimed = 1) AS claimed
+    FROM sessions_archive s ORDER BY s.closed_at DESC, s.archive_id DESC
+  `);
+  const deleteArchivedRows = [
+    'DELETE FROM gift_images_archive WHERE archive_id = ?',
+    'DELETE FROM gifts_archive WHERE archive_id = ?',
+    'DELETE FROM participants_archive WHERE archive_id = ?',
+    'DELETE FROM sessions_archive WHERE archive_id = ?',
+  ].map((sql) => db.prepare(sql));
 
   // photoOf: the giver whose photo changed with this event, if any; their photo row is written in the same transaction
   function persistSession(code, { photoOf = null } = {}) {
@@ -209,7 +227,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     try {
       db.exec('BEGIN');
       upsertSession.run(snap.code, snap.hostToken, snap.hostParticipantId, snap.createdAt, snap.state,
-        snap.event.name, snap.event.theme, snap.event.banner, JSON.stringify(snap.boardOrder), snap.deadline);
+        snap.event.name, snap.event.theme, snap.event.banner, JSON.stringify(snap.boardOrder), snap.deadline, snap.event.game);
       deleteParticipantsForCode.run(snap.code);
       deleteGiftsForCode.run(snap.code);
       snap.participants.forEach((p, seq) => {
@@ -229,6 +247,21 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     }
   }
 
+  // a session deleted for good: its live rows go and nothing is archived
+  function purgeSession(code) {
+    try {
+      db.exec('BEGIN');
+      deleteParticipantsForCode.run(code);
+      deleteGiftsForCode.run(code);
+      deleteImagesForCode.run(code);
+      deleteSession.run(code);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      log.error('purge_failed', { err, code });
+    }
+  }
+
   // reads the rows from disk rather than the store: by the time 'closed' fires, the store has dropped the session
   function removeSession(code) {
     try {
@@ -236,7 +269,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
       const row = selectSession.get(code);
       if (row) {
         const { lastInsertRowid } = insertArchiveSession.run(row.code, row.host_token, row.host_participant_id,
-          row.created_at, row.state, row.event_name, row.theme, row.banner, row.board_order, now(), row.deadline);
+          row.created_at, row.state, row.event_name, row.theme, row.banner, row.board_order, now(), row.deadline, row.game_name);
         for (const p of selectParticipants.all(code)) {
           insertArchiveParticipant.run(lastInsertRowid, p.id, p.seq, p.token, p.name, p.name_key, p.fun_fact,
             p.is_host, p.assigned_to, p.claimed);
@@ -269,7 +302,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
       if (!me) continue;
       const match = participants.find((p) => p.id === me.assigned_to);
       if (!match) return null;
-      return { archiveId: session.archive_id, me, match, giver: participants.find((p) => p.assigned_to === me.id) };
+      return { session, me, match, giver: participants.find((p) => p.assigned_to === me.id) };
     }
     return null;
   }
@@ -279,10 +312,12 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
   function getArchivedResult(code, token) {
     const self = archivedSelf(code, token);
     if (!self) return null;
-    const { archiveId, me, match, giver } = self;
+    const { session, me, match, giver } = self;
+    const archiveId = session.archive_id;
     const gift = giver ? selectArchiveGift.get(archiveId, giver.id) : undefined;
     const sent = selectArchiveGift.get(archiveId, me.id);
     return {
+      event: { name: session.event_name, game: session.game_name, theme: session.theme, banner: session.banner },
       assignedName: match.name,
       assignedFunFact: match.fun_fact,
       text: gift?.text ?? null,
@@ -292,11 +327,33 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     };
   }
 
+  // ended sessions for the overview: counts only, never names, tokens or gifts
+  function listArchived() {
+    return selectArchiveSummaries.all().map((r) => ({
+      archiveId: r.archive_id, code: r.code, createdAt: r.created_at, closedAt: r.closed_at, state: r.state,
+      deadline: r.deadline, event: { name: r.event_name, game: r.game_name, theme: r.theme, banner: r.banner },
+      participants: r.participants, gifts: r.gifts, opened: r.opened, claimed: r.claimed,
+    }));
+  }
+
+  // an ended session gone for good, photos and all; false when there was no such session
+  function deleteArchived(archiveId) {
+    db.exec('BEGIN');
+    try {
+      const changes = deleteArchivedRows.map((stmt) => stmt.run(archiveId).changes);
+      db.exec('COMMIT');
+      return changes[3] > 0;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   // which: 'received' for the photo someone gave this token, 'sent' for the one it gave
   function getArchivedImage(code, token, which) {
     const self = archivedSelf(code, token);
     const giverId = which === 'sent' ? self?.me.id : self?.giver?.id;
-    const row = giverId ? selectArchiveImage.get(self.archiveId, giverId) : undefined;
+    const row = giverId ? selectArchiveImage.get(self.session.archive_id, giverId) : undefined;
     return row ? { type: row.type, bytes: Buffer.from(row.bytes) } : null;
   }
 
@@ -314,10 +371,12 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
       case 'delivered':
       case 'gift_claimed':
       case 'deadline_changed':
+      case 'event_changed':
         persistSession(event.code);
         break;
       case 'closed':
-        removeSession(event.code);
+        if (event.reason === 'deleted') purgeSession(event.code);
+        else removeSession(event.code);
         break;
     }
   });
@@ -332,7 +391,7 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
         hostParticipantId: row.host_participant_id,
         createdAt: row.created_at,
         state: row.state,
-        event: { name: row.event_name, theme: row.theme, banner: row.banner },
+        event: { name: row.event_name, game: row.game_name, theme: row.theme, banner: row.banner },
         boardOrder: JSON.parse(row.board_order),
         deadline: row.deadline,
         participants: participants.map((p) => ({
@@ -351,6 +410,8 @@ export function createPersistence({ dbPath, store, log, now = Date.now }) {
     loadAll,
     getArchivedResult,
     getArchivedImage,
+    listArchived,
+    deleteArchived,
     close: () => { unsubscribe(); db.close(); },
   };
 }

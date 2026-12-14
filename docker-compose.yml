@@ -11,7 +11,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      SESSION_TTL_MIN: "120"
+      SESSION_TTL_MIN: "20160"   # 14 days: lasts past Christmas
       DB_PATH: "/data/sessions.db"
     volumes:
       - santa-data:/data

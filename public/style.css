@@ -251,6 +251,11 @@ input[type="datetime-local"] {
 }
 .chip.done { border-color: var(--green); color: var(--green); }
 
+.theme-row { display: flex; align-items: flex-end; gap: 16px; }
+.theme-row .field { flex: 1; }
+.theme-row .present { flex: none; margin-bottom: 2px; }
+.banner-preview { margin: 0; max-height: 140px; }
+
 /* Deadline */
 .due { margin: 0; text-align: center; color: var(--muted); }
 .due.late { color: var(--gold); font-style: italic; }

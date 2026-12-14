@@ -37,12 +37,12 @@ function wireSubmit(form, button, errBox, handler) {
   });
 }
 
+const bannerUrl = (name) => `/api/banners/${encodeURIComponent(name)}`;
+
 // the event's own name and banner replace the generic heading once a session is known
 function logo(sub, event = null) {
   return el('header', { class: 'brand' },
-    event?.banner
-      ? el('img', { class: 'banner', src: `/api/banners/${encodeURIComponent(event.banner)}`, alt: '' })
-      : null,
+    event?.banner ? el('img', { class: 'banner', src: bannerUrl(event.banner), alt: '' }) : null,
     el('h1', {}, event?.name ?? 'Secret Santa'),
     sub ? el('p', { class: 'sub' }, sub) : null,
   );
@@ -94,11 +94,23 @@ export function renderLanding({ remembered, canHost, onHost, onParticipant, onCo
 
 const select = (id, options) => el('select', { id }, options.map(([value, label]) => el('option', { value }, label)));
 
-/** decorations: { themes: [{ id, label }], banners: [name] }, or null while unknown (the pickers wait). */
-export function renderHostCreate({ decorations, onCreate, onBack }) {
+/**
+ * decorations: { themes: [{ id, label }], banners: [name] }, or null while unknown (the pickers wait).
+ * Picking a theme calls onThemePreview, which re-colours the page around the form without rebuilding it;
+ * a small gift box and the chosen banner show the rest of the look before anything is created.
+ */
+export function renderHostCreate({ decorations, previewTheme, onThemePreview, onCreate, onBack }) {
   const eventName = el('input', { id: 'hc-event', type: 'text', maxlength: '60', autocomplete: 'off', placeholder: 'Office party' });
   const theme = select('hc-theme', [['', 'No theme'], ...(decorations?.themes ?? []).map((t) => [t.id, t.label])]);
+  theme.value = previewTheme ?? '';
+  theme.addEventListener('change', () => onThemePreview(theme.value || null));
   const banner = select('hc-banner', [['', 'No banner'], ...(decorations?.banners ?? []).map((b) => [b, b])]);
+  const bannerPreview = el('img', { class: 'banner banner-preview', alt: '', hidden: '' });
+  banner.addEventListener('change', () => {
+    bannerPreview.hidden = !banner.value;
+    if (banner.value) bannerPreview.src = bannerUrl(banner.value);
+    else bannerPreview.removeAttribute('src');
+  });
   const name = el('input', { id: 'hc-name', type: 'text', maxlength: '40', autocomplete: 'off', required: '' });
   const fact = el('textarea', { id: 'hc-fact', maxlength: '200', rows: '3' });
   const skip = el('input', { id: 'hc-skip', type: 'checkbox' });
@@ -114,8 +126,10 @@ export function renderHostCreate({ decorations, onCreate, onBack }) {
   const submit = el('button', { type: 'submit', class: 'btn primary big' }, 'Create session');
   const form = el('form', { class: 'stack', novalidate: '' },
     field('hc-event', 'Event name', eventName, 'Optional. Shown at the top for everyone.'),
-    decorations?.themes.length ? field('hc-theme', 'Theme', theme) : null,
-    decorations?.banners.length ? field('hc-banner', 'Banner', banner) : null,
+    decorations?.themes.length
+      ? el('div', { class: 'theme-row' }, field('hc-theme', 'Theme', theme), giftBox({ label: 'How the gift boxes look with this theme' }))
+      : null,
+    decorations?.banners.length ? el('div', { class: 'stack' }, field('hc-banner', 'Banner', banner), bannerPreview) : null,
     fields,
     el('label', { class: 'check', for: 'hc-skip' }, skip, el('span', {}, 'I do NOT participate (organizer only)')),
     err, submit,

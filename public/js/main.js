@@ -51,6 +51,7 @@ const s = {
   ended: null,             // message string when in the ended view
   endedResult: null,       // archived result shown alongside `ended`, if one was found
   endedFrom: null,         // { code, token } the archived result belongs to, for its photos
+  previewTheme: null,      // the theme picked on the create form, shown before the session exists
 };
 
 // photos fetched with the token, by photo id (or 'archive:received' / 'archive:sent'): promise and, once loaded, URL
@@ -287,6 +288,7 @@ function send(msg, { pending = null } = {}) {
 }
 
 function afterAuth({ code, token, role, name }) {
+  s.previewTheme = null; // from here on, the session's own theme applies
   const ident = { code, token, role, name };
   identity.save(ident);
   try { history.replaceState(null, '', '/?s=' + encodeURIComponent(code)); } catch { /* ignore */ }
@@ -421,7 +423,21 @@ function onClaim() {
   if (send({ type: 'claim_gift' }, { pending: 'claim_gift' })) render();
 }
 
+// the page's look: the session's own theme, or on the create form the one being tried out
+function applyTheme() {
+  const theme = s.event?.theme ?? (!s.id && s.screen === 'hostCreate' ? s.previewTheme : null);
+  if (theme) document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+}
+
+// no render: re-colouring the page must not rebuild the form and lose what was typed
+function onThemePreview(theme) {
+  s.previewTheme = theme;
+  applyTheme();
+}
+
 function backToStart() {
+  s.previewTheme = null;
   s.ended = null;
   s.endedResult = null;
   s.endedFrom = null;
@@ -509,7 +525,9 @@ function currentView() {
   }
 
   if (s.screen === 'hostCreate' && s.canHost) {
-    return views.renderHostCreate({ decorations: s.decorations, onCreate, onBack: backToStart });
+    return views.renderHostCreate({
+      decorations: s.decorations, previewTheme: s.previewTheme, onThemePreview, onCreate, onBack: backToStart,
+    });
   }
   if (s.screen === 'join') {
     return views.renderJoin({ code: s.joinCode, onJoin, onBack: backToStart });
@@ -559,8 +577,7 @@ function render() {
   };
   const y = window.scrollY;
 
-  if (s.event?.theme) document.documentElement.dataset.theme = s.event.theme;
-  else delete document.documentElement.dataset.theme;
+  applyTheme();
   app.replaceChildren(currentView());
   s.animateMatch = false;
   s.giftArriving = false;
@@ -576,14 +593,14 @@ function render() {
 
 // ---- bootstrap (§8.3) ------------------------------------------------------
 (function boot() {
-  // asked once; the landing page waits for the answer before offering "I am the HOST", and the
-  // create form for the decorations, so neither flashes up for nothing
-  api.getCapabilities().then(({ canHost }) => {
+  // asked once; "I am the HOST" waits for both answers, so it never flashes up for someone who may not
+  // host, and the create form always has its theme and banner pickers
+  Promise.all([api.getCapabilities(), api.getDecorations()]).then(([{ canHost }, decorations]) => {
+    s.decorations = decorations;
     s.canHost = canHost;
     // only the landing screen depends on it; re-rendering a form would wipe what was typed
     if (!s.id && !s.ended && s.screen === 'landing') render();
   });
-  api.getDecorations().then((decorations) => { s.decorations = decorations; });
 
   let urlCode = '';
   try { urlCode = (new URLSearchParams(location.search).get('s') || '').trim().slice(0, 14); } catch { /* ignore */ }

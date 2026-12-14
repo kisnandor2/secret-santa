@@ -388,6 +388,67 @@ test('the host can move the deadline; everyone sees the new date', { timeout: 30
   await assertClean([host, ...people]);
 });
 
+test('the create form previews the theme and the banner before anything is created', { timeout: 30000 }, async () => {
+  const host = await newPerson('host');
+  const { page } = host;
+  const theme = () => page.evaluate(() => document.documentElement.dataset.theme ?? null);
+  const boxColour = () => page.locator('.theme-row .present .box').evaluate((b) => getComputedStyle(b).backgroundImage);
+  await page.goto(server.base + '/');
+  await page.getByRole('button', { name: 'I am the HOST' }).click();
+  await page.locator('#hc-event').fill('Office party');
+  await page.locator('#hc-name').fill('Hosty');
+  assert.equal(await theme(), null);
+  const classic = await boxColour();
+
+  await page.locator('#hc-theme').selectOption('cabin');
+  assert.equal(await theme(), 'cabin');
+  assert.notEqual(await boxColour(), classic, 'the preview box wears the theme');
+  // trying a theme must not lose what was typed
+  assert.equal(await page.locator('#hc-event').inputValue(), 'Office party');
+  assert.equal(await page.locator('#hc-name').inputValue(), 'Hosty');
+
+  await page.locator('#hc-theme').selectOption('');
+  assert.equal(await theme(), null);
+  await page.locator('#hc-theme').selectOption('frost');
+  await page.getByRole('button', { name: 'Back' }).click();
+  await page.getByRole('button', { name: 'I am the HOST' }).waitFor();
+  assert.equal(await theme(), null, 'leaving the form drops the preview');
+
+  await page.getByRole('button', { name: 'I am the HOST' }).click();
+  assert.equal(await page.locator('#hc-theme').inputValue(), '', 'a new form starts without a theme');
+  await page.locator('#hc-theme').selectOption('frost');
+  await page.locator('#hc-name').fill('Hosty');
+  await page.getByRole('button', { name: 'Create session' }).click();
+  await page.locator('.view-host .code').waitFor();
+  assert.equal(await theme(), 'frost', 'the session keeps the theme it was created with');
+
+  await assertClean([host]);
+});
+
+test('the banner picker shows the chosen banner', { timeout: 30000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'santa-e2e-banners-'));
+  const host = await newPerson('host');
+  // any real picture will do as a banner: the page's own heading
+  await host.page.goto(server.base + '/');
+  fs.writeFileSync(path.join(dir, 'snow.png'), await host.page.locator('h1').screenshot());
+  const withBanners = await startTestServer({ BANNER_DIR: dir });
+  try {
+    const { page } = host;
+    await page.goto(withBanners.base + '/');
+    await page.getByRole('button', { name: 'I am the HOST' }).click();
+    const preview = page.locator('.banner-preview');
+    assert.equal(await preview.isVisible(), false);
+    await page.locator('#hc-banner').selectOption('snow.png');
+    await page.waitForFunction(() => document.querySelector('.banner-preview')?.naturalWidth > 0);
+    await page.locator('#hc-banner').selectOption('');
+    assert.equal(await preview.isVisible(), false);
+    await assertClean([host]);
+  } finally {
+    await withBanners.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('non-participating host: no reveal button, nobody draws the host', { timeout: 30000 }, async () => {
   const host = await newPerson('host');
   const people = [await newPerson('p1'), await newPerson('p2'), await newPerson('p3')];
